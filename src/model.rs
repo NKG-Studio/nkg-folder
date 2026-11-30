@@ -383,11 +383,29 @@ impl Default for Workspace {
 }
 
 impl Workspace {
-    pub fn new_empty_workspace(&mut self) -> u64 {
+    pub fn open_workspace_folder(&mut self, location: Location) -> u64 {
+        let target = self.dock.focused_leaf().or_else(|| {
+            self.dock
+                .iter_all_tabs()
+                .next()
+                .map(|(path, _)| path.node_path())
+        });
+        if let Some(target) = target {
+            self.dock.set_focused_node_and_surface(target);
+            let leaf = self.dock.leaf_mut(target).expect("existing leaf");
+            if let Some(index) = leaf.tabs.iter().position(|pane| pane.location == location) {
+                leaf.set_active_tab(index).expect("existing tab");
+                return leaf.tabs[index].id;
+            }
+        }
+        self.new_pane(location)
+    }
+
+    pub fn new_pane(&mut self, location: Location) -> u64 {
         let pane_id = self.next_id;
         self.next_id += 1;
         self.dock
-            .push_to_focused_leaf(Pane::new(pane_id, Location::Empty));
+            .push_to_focused_leaf(Pane::new(pane_id, location));
         pane_id
     }
 
@@ -525,8 +543,8 @@ mod tests {
     fn empty_workspaces_are_independent_and_persist() {
         let mut state = Workspace::default();
         let before = serde_json::to_vec(&state.root).unwrap();
-        let first = state.new_empty_workspace();
-        let second = state.new_empty_workspace();
+        let first = state.new_pane(Location::Empty);
+        let second = state.new_pane(Location::Empty);
         assert_ne!(first, second);
         assert_eq!(before, serde_json::to_vec(&state.root).unwrap());
         let restored = Workspace::from_bytes(&serde_json::to_vec(&state).unwrap()).unwrap();

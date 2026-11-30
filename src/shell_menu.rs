@@ -10,12 +10,11 @@ mod native {
             Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
             System::Com::*,
             UI::{
-                Input::KeyboardAndMouse::GetActiveWindow,
                 Shell::{Common::ITEMIDLIST, *},
                 WindowsAndMessaging::*,
             },
         },
-        core::{Interface, PCSTR, PCWSTR},
+        core::{Interface, PCSTR, PCWSTR, w},
     };
 
     struct Com;
@@ -47,6 +46,37 @@ mod native {
         fn drop(&mut self) {
             unsafe {
                 let _ = DestroyMenu(self.0);
+            }
+        }
+    }
+
+    struct MenuWindow(HWND);
+    impl MenuWindow {
+        fn new() -> windows::core::Result<Self> {
+            // Keep the native modal loop and extension loading off eframe's UI thread.
+            unsafe {
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW,
+                    w!("STATIC"),
+                    w!("NKG Shell Menu"),
+                    WS_POPUP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .map(Self)
+            }
+        }
+    }
+    impl Drop for MenuWindow {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DestroyWindow(self.0);
             }
         }
     }
@@ -264,9 +294,23 @@ mod native {
     pub fn show(paths: &[PathBuf]) -> Result<(), String> {
         let result = (|| -> windows::core::Result<()> {
             let _com = Com::new()?;
-            let owner = unsafe { GetActiveWindow() };
-            if owner.0.is_null() {
-                return Err(windows::core::Error::from_thread());
+            let window = MenuWindow::new()?;
+            let owner = window.0;
+            let mut point = POINT::default();
+            unsafe {
+                GetCursorPos(&mut point)?;
+            }
+            // Initialize the Shell icon handler cache before QueryContextMenu can
+            // load DLLs. The Libraries submenu may reenter while an extension's
+            // DllMain holds the loader lock; starting its cache thread then deadlocks.
+            unsafe {
+                let library: IShellItemImageFactory =
+                    SHGetKnownFolderItem(&FOLDERID_DocumentsLibrary, KF_FLAG_DEFAULT, None)?;
+                let bitmap = library.GetImage(
+                    windows::Win32::Foundation::SIZE { cx: 16, cy: 16 },
+                    SIIGBF_ICONONLY,
+                )?;
+                let _ = windows::Win32::Graphics::Gdi::DeleteObject(bitmap.into());
             }
             let context: IContextMenu = shell_object(paths, owner)?;
             let menu = Menu(unsafe { CreatePopupMenu()? });
@@ -279,10 +323,6 @@ mod native {
                 menu3: context.cast().ok(),
                 menu2: context.cast().ok(),
             };
-            let mut point = POINT::default();
-            unsafe {
-                GetCursorPos(&mut point)?;
-            }
             if !unsafe {
                 SetWindowSubclass(
                     owner,
@@ -296,6 +336,7 @@ mod native {
                 return Err(windows::core::Error::from_thread());
             }
             let command = unsafe {
+                let _ = SetForegroundWindow(owner);
                 TrackPopupMenuEx(
                     menu.0,
                     TPM_RETURNCMD.0 | TPM_RIGHTBUTTON.0,
@@ -307,6 +348,7 @@ mod native {
             }
             .0;
             unsafe {
+                let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
                 let _ = RemoveWindowSubclass(owner, Some(menu_proc), 0x4e4b47);
             }
             if command > 0 {
@@ -329,6 +371,46 @@ mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn menu_thread_shows_folders_and_files_without_an_active_app_window() {
+            use std::{sync::mpsc, time::Duration};
+            thread_local! {
+                static CANCELLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+            }
+            unsafe extern "system" fn cancel(_: HWND, _: u32, _: usize, _: u32) {
+                let mut info = GUITHREADINFO {
+                    cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                    ..Default::default()
+                };
+                let thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+                if unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok()
+                    && info.flags.contains(GUI_INMENUMODE)
+                    && unsafe { EndMenu() }.is_ok()
+                {
+                    CANCELLED.set(true);
+                }
+            }
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let root = tempfile::tempdir().unwrap();
+                let path = root.path().join("menu-test.txt");
+                std::fs::write(&path, "test").unwrap();
+                let timer = unsafe { SetTimer(None, 0, 100, Some(cancel)) };
+                assert_ne!(timer, 0);
+                for path in [root.path(), path.as_path(), root.path()] {
+                    CANCELLED.set(false);
+                    show(&[path.to_path_buf()]).unwrap();
+                    assert!(CANCELLED.get(), "menu did not enter its message loop");
+                }
+                unsafe {
+                    KillTimer(None, timer).unwrap();
+                }
+                tx.send(()).unwrap();
+            });
+            rx.recv_timeout(Duration::from_secs(20))
+                .expect("Shell menu thread hung while showing/cancelling");
+        }
+
         #[test]
         fn broken_association_offers_choice_only_for_existing_files() {
             use windows::Win32::Foundation::{

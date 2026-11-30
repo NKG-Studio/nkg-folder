@@ -402,6 +402,7 @@ fn tool_button(ui: &mut egui::Ui, icon: Icon, label: &str, size: [f32; 2]) -> eg
 enum Action {
     Navigate(u64, Location),
     NewPane(Location),
+    OpenWorkspaceFolder(Location),
     NewEmptyWorkspace,
     BindPane(u64, Vec<PathBuf>),
     Choose(u64),
@@ -439,6 +440,7 @@ enum Event {
     Progress(String),
     Finished(Result<String, String>),
     Opened(Result<(), String>),
+    SystemMenuClosed(Result<(), String>),
 }
 
 enum Edit {
@@ -475,6 +477,7 @@ pub struct FolderApp {
     delete: Option<(Vec<PathBuf>, bool, TargetGuards)>,
     cut_guards: TargetGuards,
     busy: bool,
+    system_menu_open: bool,
     config: PathBuf,
     writable: bool,
     _lock: Option<fs::File>,
@@ -568,6 +571,7 @@ impl FolderApp {
             delete: None,
             cut_guards: Vec::new(),
             busy: false,
+            system_menu_open: false,
             config,
             writable: error.is_none(),
             _lock: lock,
@@ -650,7 +654,7 @@ impl FolderApp {
                             let target = if index == 0 {
                                 id
                             } else {
-                                self.workspace.new_empty_workspace()
+                                self.workspace.new_pane(Location::Empty)
                             };
                             if let Some((_, pane)) = self
                                 .workspace
@@ -717,6 +721,13 @@ impl FolderApp {
                 Event::Opened(result) => {
                     if let Err(e) = result {
                         self.message(Err(e));
+                    }
+                }
+                Event::SystemMenuClosed(result) => {
+                    self.system_menu_open = false;
+                    self.refresh();
+                    if let Err(error) = result {
+                        self.message(Err(error));
                     }
                 }
             }
@@ -840,7 +851,7 @@ impl FolderApp {
                     }
                 }
                 Action::NewEmptyWorkspace => {
-                    self.active = self.workspace.new_empty_workspace();
+                    self.active = self.workspace.new_pane(Location::Empty);
                 }
                 Action::BindPane(id, paths) => {
                     let tx = self.tx.clone();
@@ -855,15 +866,16 @@ impl FolderApp {
                     });
                 }
                 Action::NewPane(location) => {
-                    let id = self.workspace.next_id;
-                    self.workspace.next_id += 1;
-                    self.workspace
-                        .dock
-                        .push_to_focused_leaf(Pane::new(id, location));
-                    self.active = id;
+                    self.active = self.workspace.new_pane(location);
+                }
+                Action::OpenWorkspaceFolder(location) => {
+                    self.active = self.workspace.open_workspace_folder(location);
                 }
                 Action::Choose(id) => self.chooser = Some(id),
                 Action::SystemMenu(paths) => {
+                    if self.system_menu_open {
+                        continue;
+                    }
                     if let Err(error) = self
                         .target_guards(&paths)
                         .and_then(|g| files::validate_targets(&g))
@@ -872,10 +884,14 @@ impl FolderApp {
                         self.refresh();
                         continue;
                     }
-                    if let Err(error) = crate::shell_menu::show(&paths) {
-                        self.message(Err(error));
-                    }
-                    self.refresh();
+                    self.system_menu_open = true;
+                    let tx = self.tx.clone();
+                    let ctx = ctx.clone();
+                    thread::spawn(move || {
+                        let result = crate::shell_menu::show(&paths);
+                        let _ = tx.send(Event::SystemMenuClosed(result));
+                        ctx.request_repaint();
+                    });
                 }
                 Action::Open(path) => {
                     let tx = self.tx.clone();
@@ -2294,8 +2310,8 @@ fn library_node(
                 Kind::Link {
                     path,
                     directory: true,
-                } => Action::NewPane(Location::Disk(path.clone())),
-                _ => Action::NewPane(Location::Virtual(node.id)),
+                } => Action::OpenWorkspaceFolder(Location::Disk(path.clone())),
+                _ => Action::OpenWorkspaceFolder(Location::Virtual(node.id)),
             });
         }
         if node.id != 0 {
@@ -2331,7 +2347,7 @@ fn virtual_menu(
         }
         if matches!(node.kind, Kind::Folder(_)) {
             if ui.button("打开为面板").clicked() {
-                actions.push(Action::NewPane(Location::Virtual(node.id)));
+                actions.push(Action::OpenWorkspaceFolder(Location::Virtual(node.id)));
                 ui.close();
             }
             if ui.button("新建虚拟文件夹").clicked() {
@@ -3577,6 +3593,74 @@ mod tests {
     }
 
     #[test]
+    fn workspace_folder_double_click_reuses_tabs_only_in_the_focused_dock() {
+        let ctx = egui::Context::default();
+        let mut state = Workspace::default();
+        let node = Node {
+            id: 42,
+            name: "1030AB_Android".into(),
+            kind: Kind::Link {
+                path: PathBuf::from("E:/Work/AB_Android"),
+                directory: true,
+            },
+        };
+        let mut actions = Vec::new();
+        let mut expanded = HashSet::new();
+        let mut double_click = |start: f64| {
+            let pos = egui::pos2(65.0, 12.0);
+            for (frame, pressed) in [None, Some(true), Some(false), Some(true), Some(false)]
+                .into_iter()
+                .enumerate()
+            {
+                let mut events = vec![egui::Event::PointerMoved(pos)];
+                if let Some(pressed) = pressed {
+                    events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    });
+                }
+                let _ = ctx.run_ui(
+                    egui::RawInput {
+                        time: Some(start + frame as f64 * 0.02),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| library_node(ui, &node, 0, &mut expanded, &mut actions),
+                );
+            }
+            let [Action::OpenWorkspaceFolder(location)] = actions.as_slice() else {
+                panic!("expected one folder open");
+            };
+            let location = location.clone();
+            actions.clear();
+            location
+        };
+        let before = state.dock.iter_all_tabs().count();
+        let id = state.open_workspace_folder(double_click(0.0));
+        let first_leaf = state.dock.focused_leaf().unwrap();
+        let other = state
+            .dock
+            .iter_all_tabs()
+            .map(|(path, _)| path.node_path())
+            .find(|&path| path != first_leaf)
+            .unwrap();
+        state.dock.set_focused_node_and_surface(other);
+        let second_id = state.open_workspace_folder(double_click(1.0));
+        assert_ne!(id, second_id);
+        assert_eq!(state.dock.focused_leaf(), Some(other));
+        assert_eq!(state.dock.find_active_focused().unwrap().1.id, second_id);
+
+        state.new_pane(Location::Empty); // Cover the folder tab in the second dock.
+        assert_eq!(state.open_workspace_folder(double_click(2.0)), second_id);
+        assert_eq!(state.dock.find_active_focused().unwrap().1.id, second_id);
+        state.dock.set_focused_node_and_surface(first_leaf);
+        assert_eq!(state.open_workspace_folder(double_click(3.0)), id);
+        assert_eq!(state.dock.iter_all_tabs().count(), before + 3);
+    }
+
+    #[test]
     fn searched_group_can_expand_and_collapse_across_frames() {
         let ctx = egui::Context::default();
         let root = Node {
@@ -4048,6 +4132,7 @@ mod tests {
             delete: None,
             cut_guards: Vec::new(),
             busy: false,
+            system_menu_open: false,
             config: root.join("workspace.json"),
             writable: false,
             _lock: None,
