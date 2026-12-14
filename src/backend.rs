@@ -99,6 +99,33 @@ pub(crate) mod native_path {
         )))
     }
 }
+// Most hits are Unicode. Avoid a JSON number (and serde_json::Value) per UTF-16
+// code unit, retaining a lossless representation for unpaired surrogates.
+pub(crate) mod compact_path {
+    use super::*;
+
+    pub fn serialize<S: serde::Serializer>(value: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+        match value.to_str() {
+            Some(text) => serializer.serialize_str(text),
+            None => native_path::serialize(value, serializer),
+        }
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<PathBuf, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Encoded {
+            Text(String),
+            Wide(NativePath),
+        }
+        Ok(match Encoded::deserialize(deserializer)? {
+            Encoded::Text(text) => text.into(),
+            Encoded::Wide(path) => path.0,
+        })
+    }
+}
 pub(crate) mod native_paths {
     use super::*;
     pub fn serialize<S: serde::Serializer>(
@@ -179,6 +206,17 @@ pub(crate) enum Command {
         query: String,
     },
     Rebuild(u64),
+    GlobalDelete {
+        session: u64,
+        #[serde(with = "native_path")]
+        path: PathBuf,
+        active: bool,
+    },
+    DiskUsage(#[serde(with = "native_path")] PathBuf),
+    DiskRequest {
+        session: u64,
+        request: crate::disk_usage::Request,
+    },
     Cancel(u64),
     Search {
         #[serde(with = "native_paths")]
@@ -645,6 +683,10 @@ fn worker_args(args: Vec<std::ffi::OsString>) -> bool {
 fn serve(mut pipe: Pipe) -> Result<(), String> {
     let writer = Arc::new(Mutex::new(pipe.clone()));
     let jobs = Arc::new(Mutex::new(HashMap::<u64, Arc<AtomicBool>>::new()));
+    let disks = Arc::new(Mutex::new(HashMap::<
+        u64,
+        mpsc::Sender<crate::disk_usage::Request>,
+    >::new()));
     let globals = Arc::new(Mutex::new(HashMap::<
         u64,
         crate::global_search::RemoteControl,
@@ -664,6 +706,22 @@ fn serve(mut pipe: Pipe) -> Result<(), String> {
             } => {
                 if let Some(control) = globals.lock().unwrap().get(&session) {
                     control.query(ticket, query);
+                }
+                continue;
+            }
+            Command::GlobalDelete {
+                session,
+                path,
+                active,
+            } => {
+                if let Some(control) = globals.lock().unwrap().get(&session) {
+                    control.deletion(path, active);
+                }
+                continue;
+            }
+            Command::DiskRequest { session, request } => {
+                if let Some(tx) = disks.lock().unwrap().get(&session) {
+                    let _ = tx.send(request);
                 }
                 continue;
             }
@@ -688,8 +746,18 @@ fn serve(mut pipe: Pipe) -> Result<(), String> {
         jobs.lock().unwrap().insert(request.id, stop);
         let jobs = jobs.clone();
         let globals = globals.clone();
+        let disks = disks.clone();
         thread::spawn(move || {
-            let result = dispatch(request.command, &sink, &globals);
+            let result = match request.command {
+                Command::DiskUsage(root) => {
+                    let (tx, rx) = mpsc::channel();
+                    disks.lock().unwrap().insert(sink.id, tx);
+                    let result = crate::disk_usage::serve(root, &sink, rx);
+                    disks.lock().unwrap().remove(&sink.id);
+                    result
+                }
+                command => dispatch(command, &sink, &globals),
+            };
             if let Err(error) = result {
                 sink.error(error);
             }
@@ -949,11 +1017,17 @@ mod tests {
 
             let resolved: (NativePath, bool) = client.call(Command::Resolve(path.clone())).unwrap();
             assert!(resolved.1);
-            let _: String = client
-                .call(Command::Operate(crate::files::Operation::PermanentDelete(
+            let deletion = client
+                .stream(Command::Operate(crate::files::Operation::PermanentDelete(
                     vec![path.join("protected.txt")],
                 )))
                 .unwrap();
+            loop {
+                let (_, done): (String, bool) = deletion.recv().unwrap();
+                if done {
+                    break;
+                }
+            }
         }
         fs::remove_dir(path).unwrap();
     }

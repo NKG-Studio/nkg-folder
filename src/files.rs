@@ -1,3 +1,6 @@
+#[cfg(windows)]
+mod delete;
+
 use crate::model::display_path;
 use eframe::egui;
 use std::{
@@ -484,6 +487,11 @@ pub enum Operation {
     },
     Trash(#[serde(with = "crate::backend::native_paths")] Vec<PathBuf>),
     PermanentDelete(#[serde(with = "crate::backend::native_paths")] Vec<PathBuf>),
+    DiskDelete {
+        #[serde(with = "crate::backend::native_path")]
+        path: PathBuf,
+        total: u64,
+    },
 }
 
 impl Operation {
@@ -494,6 +502,13 @@ impl Operation {
             } else {
                 Err("后台文件操作要求绝对路径".to_string())
             }
+        };
+        let check_delete = |p: &Path| {
+            check(p)?;
+            if p.parent().is_none() || p.file_name().is_none() {
+                return Err("不能删除根目录".to_string());
+            }
+            Ok(())
         };
         match self {
             Self::Checked(guards, op) => {
@@ -523,68 +538,25 @@ impl Operation {
                 validate_name(name)
             }
             Self::Trash(paths) | Self::PermanentDelete(paths) => {
-                for p in paths {
-                    check(p)?;
-                    if p.parent().is_none() || p.file_name().is_none() {
-                        return Err("不能删除根目录".into());
-                    }
-                }
-                Ok(())
+                paths.iter().try_for_each(|p| check_delete(p))
             }
+            Self::DiskDelete { path, .. } => check_delete(path),
         }
     }
 }
 
-fn permanent_delete(paths: Vec<PathBuf>) -> Result<String, String> {
+fn permanent_delete(
+    paths: &[PathBuf],
+    total: Option<u64>,
+    progress: impl FnMut(String),
+) -> Result<String, String> {
     #[cfg(not(windows))]
     {
-        let _ = paths;
+        let _ = (paths, total, progress);
         Err("永久删除仅支持 Windows".into())
     }
     #[cfg(windows)]
-    {
-        let mut targets = Vec::new();
-        for path in paths {
-            if !path.is_absolute()
-                || is_link(&fs::symlink_metadata(&path).map_err(|e| e.to_string())?)
-            {
-                return Err("永久删除要求绝对路径，且不接受符号链接 / 目录联接作为目标".into());
-            }
-            let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
-            if path.parent().is_none() || path.file_name().is_none() {
-                return Err("不能永久删除磁盘或共享根目录".into());
-            }
-            if !targets.contains(&path) {
-                targets.push(path);
-            }
-        }
-        let targets: Vec<_> = targets
-            .iter()
-            .filter(|p| {
-                !targets
-                    .iter()
-                    .any(|other| *p != other && p.starts_with(other))
-            })
-            .collect();
-        if targets.is_empty() {
-            return Err("未选择删除目标".into());
-        }
-        for path in &targets {
-            let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-            let result = if meta.is_dir() {
-                fs::remove_dir_all(path)
-            } else {
-                fs::remove_file(path)
-            };
-            result.map_err(|e| format!("永久删除未全部完成，请刷新检查：{e}"))?;
-        }
-        for path in &targets {
-            if fs::symlink_metadata(path).is_ok() {
-                return Err(format!("删除后目标仍存在：{}", display_path(path)));
-            }
-        }
-        Ok(format!("已永久删除 {} 项", targets.len()))
-    }
+    delete::run(paths, total, progress)
 }
 
 pub fn operate(op: Operation, mut progress: impl FnMut(String)) -> Result<String, String> {
@@ -620,7 +592,10 @@ pub fn operate(op: Operation, mut progress: impl FnMut(String)) -> Result<String
             validate_targets(&expected)?;
             operate(*operation, progress)
         }
-        Operation::PermanentDelete(paths) => permanent_delete(paths),
+        Operation::PermanentDelete(paths) => permanent_delete(&paths, None, progress),
+        Operation::DiskDelete { path, total } => {
+            permanent_delete(std::slice::from_ref(&path), Some(total), progress)
+        }
         Operation::PasteClipboard(destination, expected) => {
             let clipboard = crate::clipboard::read()?;
             let guards = if clipboard.moving {
@@ -793,23 +768,18 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        assert!(permanent_delete(vec![dir.join("junction")]).is_err());
+        let remove = |paths: &[PathBuf]| permanent_delete(paths, None, |_| {});
+        assert!(remove(&[dir.join("junction")]).is_err());
+        assert!(remove(&[dir.join("junction").join("safe.txt")]).is_err());
         let root = workspace.ancestors().last().unwrap().to_path_buf();
-        assert!(permanent_delete(vec![dir.clone(), root]).is_err());
+        assert!(remove(&[dir.clone(), root]).is_err());
         assert!(child.exists());
-        // .NET Framework can refuse junction deletion; external contents must survive even on failure.
-        let result = permanent_delete(vec![dir.clone(), child, dir.clone()]);
-        assert_eq!(fs::read_to_string(keep.join("safe.txt")).unwrap(), "keep");
-        if result.is_err() {
-            let link = dir.join("junction");
-            if fs::symlink_metadata(&link).is_ok() {
-                fs::remove_dir(link).unwrap();
-            }
-            permanent_delete(vec![dir.clone()]).unwrap();
-        }
+        let mut last = String::new();
+        permanent_delete(&[dir.clone(), child, dir.clone()], None, |msg| last = msg).unwrap();
+        assert!(last.contains("已永久删除 4 项"), "{last}");
         assert!(!dir.exists());
         assert_eq!(fs::read_to_string(keep.join("safe.txt")).unwrap(), "keep");
-        permanent_delete(vec![keep.join("safe.txt")]).unwrap();
+        remove(&[keep.join("safe.txt")]).unwrap();
         assert!(keep.exists());
         assert!(!keep.join("safe.txt").exists());
     }

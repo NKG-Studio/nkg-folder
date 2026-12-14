@@ -1,11 +1,8 @@
 //! Local filename/path index. Disk I/O and matching never run on the UI thread.
 use eframe::egui;
-use notify::EventKind;
 #[cfg(not(windows))]
-use notify::{RecursiveMode, Watcher};
+use notify::{EventKind, RecursiveMode, Watcher};
 use serde::Serialize;
-#[cfg(test)]
-use std::collections::HashMap;
 use std::{
     ffi::OsString,
     fs,
@@ -19,6 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) const CACHE_NAME: &str = "file-index-v2.sqlite";
 const LIMIT: usize = 500;
 mod database;
 #[cfg(windows)]
@@ -27,6 +25,9 @@ mod scanner;
 #[cfg(windows)]
 mod watch;
 use database::{Reader, Writer};
+
+#[cfg(windows)]
+pub(crate) use ntfs::parallel;
 
 #[derive(Clone, serde::Serialize, serde::Deserialize, Debug)]
 struct Checkpoint {
@@ -65,27 +66,14 @@ struct Index {
 
 #[derive(Clone, Debug, Serialize, serde::Deserialize)]
 pub struct Hit {
-    #[serde(with = "crate::backend::native_path")]
+    #[serde(with = "crate::backend::compact_path")]
     pub path: PathBuf,
     pub directory: bool,
-    title: String,
-    display: String,
 }
 
 impl Hit {
     fn new(path: PathBuf, directory: bool) -> Self {
-        let title = format!(
-            "{}  {}",
-            if directory { "文件夹" } else { "文件" },
-            crate::model::path_name(&path)
-        );
-        let display = crate::model::display_path(&path);
-        Self {
-            path,
-            directory,
-            title,
-            display,
-        }
+        Self { path, directory }
     }
 }
 
@@ -99,8 +87,81 @@ struct Results {
     complete: bool,
 }
 
+// Until the remote session is registered, retain the same scopes a local writer
+// would see. Once registered, send directly on the command pipe so begin precedes
+// the file operation, without waiting for the query worker's polling interval.
+#[derive(Default)]
+struct Deletions {
+    roots: Arc<[PathBuf]>,
+    active: Vec<PathBuf>,
+    finished: Vec<PathBuf>,
+    remote: Option<(Arc<crate::backend::Client>, u64)>,
+}
+
+impl Deletions {
+    fn set(&mut self, path: PathBuf, active: bool) {
+        if let Some((client, session)) = &self.remote {
+            client.send(crate::backend::Command::GlobalDelete {
+                session: *session,
+                path,
+                active,
+            });
+            return;
+        }
+        // The panel may supply a canonical \\?\C:\ path; local_roots and the
+        // database use C:\. Keep the indexed spelling for a verbatim watch root.
+        #[cfg(windows)]
+        let path = if !self.roots.is_empty() && !self.roots.iter().any(|r| path.starts_with(r)) {
+            use std::path::{Component, Prefix};
+            let mut parts = path.components();
+            let Some(Component::Prefix(prefix)) = parts.next() else {
+                return;
+            };
+            let Prefix::VerbatimDisk(drive) = prefix.kind() else {
+                return;
+            };
+            let mut normal = PathBuf::from(format!("{}:", drive as char));
+            normal.extend(parts);
+            if !self.roots.iter().any(|r| normal.starts_with(r)) {
+                return;
+            }
+            normal
+        } else {
+            path
+        };
+        if active {
+            self.active.push(path);
+        } else {
+            if let Some(i) = self.active.iter().position(|p| *p == path) {
+                self.active.swap_remove(i);
+            }
+            // A failed delete may have removed only part of the tree. Never
+            // assume absence: scanner::update checks the current path and type.
+            self.finished.push(path);
+        }
+    }
+
+    fn connect(&mut self, client: Arc<crate::backend::Client>, session: u64) {
+        for (paths, active) in [(&mut self.finished, false), (&mut self.active, true)] {
+            for path in paths.drain(..) {
+                client.send(crate::backend::Command::GlobalDelete {
+                    session,
+                    path,
+                    active,
+                });
+            }
+        }
+        self.remote = Some((client, session));
+    }
+
+    fn scopes(&self) -> impl Iterator<Item = &PathBuf> {
+        self.active.iter().chain(&self.finished)
+    }
+}
+
 struct Engine {
     index: Arc<RwLock<Index>>,
+    deletions: Arc<Mutex<Deletions>>,
     stop: Arc<AtomicBool>,
     rebuild: Arc<AtomicBool>,
     ticket: Arc<AtomicU64>,
@@ -130,8 +191,14 @@ impl Engine {
         let ticket = Arc::new(AtomicU64::new(0));
         let (tx, queries) = mpsc::channel::<(u64, String)>();
         let (results, rx) = mpsc::channel();
+        let roots: Arc<[PathBuf]> = roots.into();
+        let deletions = Arc::new(Mutex::new(Deletions {
+            roots: roots.clone(),
+            ..Default::default()
+        }));
         let engine = Self {
             index,
+            deletions: deletions.clone(),
             stop,
             rebuild,
             ticket,
@@ -182,10 +249,11 @@ impl Engine {
                 });
                 maintain(
                     data.clone(),
-                    roots,
+                    &roots,
                     &mut writer,
                     stop.clone(),
                     rebuild,
+                    deletions,
                     ctx.clone(),
                 )
             };
@@ -211,11 +279,16 @@ enum RemoteEvent {
 }
 
 pub(crate) struct RemoteControl {
+    deletions: Arc<Mutex<Deletions>>,
     ticket: Arc<AtomicU64>,
     tx: mpsc::Sender<(u64, String)>,
     rebuild: Arc<AtomicBool>,
 }
 impl RemoteControl {
+    pub fn deletion(&self, path: PathBuf, active: bool) {
+        self.deletions.lock().unwrap().set(path, active);
+    }
+
     pub fn query(&self, ticket: u64, query: String) {
         self.ticket.store(ticket, Ordering::Relaxed);
         if !query.trim().is_empty() {
@@ -235,31 +308,55 @@ pub(crate) fn serve_remote(
 ) {
     let engine = Engine::start(roots, cache, egui::Context::default());
     ready(RemoteControl {
+        deletions: engine.deletions.clone(),
         ticket: engine.ticket.clone(),
         tx: engine.tx.clone(),
         rebuild: engine.rebuild.clone(),
     });
     let mut last_status = Instant::now() - Duration::from_secs(1);
+    let mut previous = None;
+    let mut first_page = None;
     while !sink.stop.load(Ordering::Relaxed) {
         if last_status.elapsed() >= Duration::from_millis(100) {
             let index = engine.index.read().unwrap();
-            if !sink.emit(
-                &RemoteEvent::Status {
-                    count: index.count,
-                    revision: index.revision,
-                    scanning: index.scanning,
-                    skipped: index.skipped,
-                    failed: index.failed,
-                    warning: index.warning.clone(),
-                },
-                false,
-            ) {
-                break;
+            let status = (
+                index.count,
+                index.revision,
+                index.scanning,
+                index.skipped,
+                index.failed,
+                index.warning.clone(),
+            );
+            drop(index);
+            if previous.as_ref() != Some(&status) {
+                let (count, revision, scanning, skipped, failed, ref warning) = status;
+                if !sink.emit(
+                    &RemoteEvent::Status {
+                        count,
+                        revision,
+                        scanning,
+                        skipped,
+                        failed,
+                        warning: warning.clone(),
+                    },
+                    false,
+                ) {
+                    break;
+                }
+                previous = Some(status);
             }
             last_status = Instant::now();
         }
         match engine.rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(result) => {
+            Ok(mut result) => {
+                if result.ticket != engine.ticket.load(Ordering::Relaxed) {
+                    continue;
+                }
+                // The final count refers to the same read snapshot as the first page.
+                if result.complete && first_page == Some((result.ticket, result.revision)) {
+                    result.hits.clear();
+                }
+                first_page = (!result.complete).then_some((result.ticket, result.revision));
                 if !sink.emit(&RemoteEvent::Result(result), false) {
                     break;
                 }
@@ -292,8 +389,10 @@ impl Engine {
         let ticket = Arc::new(AtomicU64::new(0));
         let (tx, requests) = mpsc::channel::<(u64, String)>();
         let (results, rx) = mpsc::channel();
+        let deletions = Arc::new(Mutex::new(Deletions::default()));
         let engine = Self {
             index: index.clone(),
+            deletions: deletions.clone(),
             stop: stop.clone(),
             rebuild: rebuild.clone(),
             ticket: ticket.clone(),
@@ -306,6 +405,7 @@ impl Engine {
                 let session = stream.id;
                 // First status acknowledges registration before queries may reference this session.
                 let (first, _): (RemoteEvent, bool) = stream.recv()?;
+                deletions.lock().unwrap().connect(client.clone(), session);
                 let control_stop = stop.clone();
                 let control = client.clone();
                 thread::spawn(move || {
@@ -480,19 +580,20 @@ fn publish(data: &RwLock<Index>, ctx: &egui::Context, state: database::State) {
 
 fn maintain(
     data: Arc<RwLock<Index>>,
-    roots: Vec<PathBuf>,
+    roots: &[PathBuf],
     writer: &mut Writer,
     stop: Arc<AtomicBool>,
     rebuild: Arc<AtomicBool>,
+    deletions: Arc<Mutex<Deletions>>,
     ctx: egui::Context,
 ) -> Result<(), String> {
-    // Bounded notifications: overflow triggers a full reconciliation instead of losing changes.
-    let (events, receiver) = mpsc::sync_channel(65_536);
     #[cfg(windows)]
-    let (_watcher, mut watch_warning) = watch::Watches::start(&roots, events, rebuild.clone());
+    let (watcher, mut watch_warning) = watch::Watches::start(roots, deletions.clone());
     #[cfg(not(windows))]
-    let (_watcher, mut watch_warning) = {
+    let (_watcher, receiver, mut watch_warning) = {
+        let (events, receiver) = mpsc::sync_channel(65_536);
         let overflow = rebuild.clone();
+        let deleting = deletions.clone();
         let mut watcher = notify::RecommendedWatcher::new(
             move |event: notify::Result<notify::Event>| {
                 if let Ok(event) = &event
@@ -507,6 +608,19 @@ fn maintain(
                 {
                     return;
                 }
+                if let Ok(event) = &event
+                    && !event.need_rescan()
+                    && !event.paths.is_empty()
+                    && {
+                        let deleting = deleting.lock().unwrap();
+                        event
+                            .paths
+                            .iter()
+                            .all(|path| deleting.scopes().any(|p| path.starts_with(p)))
+                    }
+                {
+                    return;
+                }
                 if events.try_send(event).is_err() {
                     overflow.store(true, Ordering::Relaxed);
                 }
@@ -516,7 +630,7 @@ fn maintain(
         let mut watch_warning = String::new();
         match &mut watcher {
             Ok(watcher) => {
-                for root in &roots {
+                for root in roots {
                     if let Err(error) = watcher.watch(root, RecursiveMode::Recursive) {
                         watch_warning = format!("部分位置无法自动更新，请手动重建：{error}");
                     }
@@ -524,140 +638,180 @@ fn maintain(
             }
             Err(error) => watch_warning = format!("自动更新不可用，请手动重建：{error}"),
         }
-        (watcher, watch_warning)
+        (watcher, receiver, watch_warning)
     };
     let initial = writer.state()?;
     let mut checkpoints: Vec<Checkpoint> =
         serde_json::from_str(&initial.checkpoints).map_err(|e| e.to_string())?;
-    let mut full = initial.dirty || initial.roots != database::roots_key(&roots);
+    let mut full = initial.dirty || initial.roots != database::roots_key(roots);
     let mut startup = true;
     let mut last_check = Instant::now();
+    let mut lost = std::collections::HashSet::<PathBuf>::new();
+    let location = writer.location.clone();
     data.write().unwrap().warning.clone_from(&watch_warning);
     while !stop.load(Ordering::Relaxed) {
-        let requested = rebuild.swap(false, Ordering::Relaxed);
+        full |= rebuild.swap(false, Ordering::Relaxed);
         let mut changed = Vec::new();
-        let mut next_checkpoints = checkpoints.clone();
-        let mut replayed = false;
-        if startup || full || requested || last_check.elapsed() >= Duration::from_secs(30) {
-            next_checkpoints.clear();
-            for root in &roots {
-                #[cfg(windows)]
-                if !full
-                    && !requested
-                    && let Some(old) = checkpoints.iter().find(|c| &c.root == root)
-                    && let Some((paths, checkpoint)) = ntfs::changes(old, &stop)
-                {
-                    changed.extend(paths);
-                    next_checkpoints.push(checkpoint);
-                    continue;
-                }
-                if startup || full || requested || checkpoints.iter().any(|c| &c.root == root) {
-                    changed.push(root.clone());
-                }
-                #[cfg(windows)]
-                if let Some(checkpoint) = ntfs::checkpoint(root) {
-                    next_checkpoints.push(checkpoint);
-                }
+        let previous_gaps = lost.len();
+        if !startup && !full {
+            #[cfg(windows)]
+            if let Some(error) = watcher.collect(roots, &mut changed, &mut lost) {
+                watch_warning = format!("目录通知失败，已安排核对；后续请手动重建：{error}");
+                data.write().unwrap().warning.clone_from(&watch_warning);
             }
-            last_check = Instant::now();
-            replayed = true;
-        }
-        if !startup && !full && !requested {
-            let until = Instant::now() + Duration::from_millis(40);
-            while Instant::now() < until && !stop.load(Ordering::Relaxed) {
-                match receiver.recv_timeout(Duration::from_millis(40)) {
-                    Ok(Ok(event)) => {
-                        if event.need_rescan() {
-                            full = true;
-                        }
-                        let renamed = matches!(
-                            event.kind,
-                            EventKind::Modify(notify::event::ModifyKind::Name(_))
-                        );
-                        for path in event.paths {
-                            if !roots.iter().any(|root| path.starts_with(root))
-                                || cache_file(&path, Some(&writer.location.path))
-                            {
+            #[cfg(not(windows))]
+            {
+                let until = Instant::now() + Duration::from_millis(40);
+                while Instant::now() < until && !stop.load(Ordering::Relaxed) {
+                    match receiver.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                        Ok(Ok(event)) if !event.need_rescan() => {
+                            changed.extend(event.paths);
+                            if changed.len() <= 65_536 {
                                 continue;
                             }
-                            // A case-only rename leaves the old spelling accessible on Windows.
-                            // Enumerate its parent to recover the real names (also covers rapid reuse).
-                            if renamed
-                                && path.try_exists().unwrap_or(true)
-                                && let Some(parent) = path.parent()
-                                && roots.iter().any(|root| parent.starts_with(root))
-                            {
-                                changed.push(parent.to_owned());
-                            } else {
-                                changed.push(path);
-                            }
                         }
-                        if changed.len() > 65_536 {
-                            full = true;
+                        Ok(Err(error)) => {
+                            watch_warning =
+                                format!("目录通知失败，已安排核对；后续请手动重建：{error}");
+                            data.write().unwrap().warning.clone_from(&watch_warning);
+                        }
+                        Ok(Ok(_)) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            thread::sleep(Duration::from_millis(40));
                             break;
                         }
+                        Err(mpsc::RecvTimeoutError::Timeout) => break,
                     }
-                    Ok(Err(error)) => {
-                        watch_warning =
-                            format!("目录通知失败，已安排核对；后续请手动重建：{error}");
-                        data.write().unwrap().warning.clone_from(&watch_warning);
-                        full = true;
-                    }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        thread::sleep(Duration::from_millis(40))
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    full = true;
+                    break;
                 }
             }
-            if full {
-                continue;
+        }
+        let finished = {
+            let mut deleting = deletions.lock().unwrap();
+            // Events queued just before begin are covered too. Do not suppress
+            // ancestors (including a lost buffer) or the other end of a move.
+            if !deleting.active.is_empty() {
+                changed.retain(|path| !deleting.active.iter().any(|p| path.starts_with(p)));
+            }
+            std::mem::take(&mut deleting.finished)
+        };
+        // Take each volume's cursor before enumerating it. Changes during enumeration
+        // remain in both the journal and the bounded notification queue for the next pass.
+        let mut save_cursor = false;
+        let periodic = last_check.elapsed() >= Duration::from_secs(30);
+        if startup
+            || full
+            || periodic
+            || previous_gaps != lost.len()
+            || (!lost.is_empty() && !finished.is_empty())
+        {
+            #[cfg(windows)]
+            let mut next = Vec::with_capacity(roots.len());
+            #[cfg(not(windows))]
+            let next = Vec::new();
+            for root in roots {
+                let old = checkpoints.iter().find(|c| &c.root == root);
+                #[cfg(windows)]
+                if !startup
+                    && !full
+                    && ((!periodic && !lost.contains(root))
+                        || deletions
+                            .lock()
+                            .unwrap()
+                            .active
+                            .iter()
+                            .any(|p| p.starts_with(root)))
+                {
+                    // Never advance the durable cursor past suppressed events.
+                    // Collapse repeated overflows during the operation into one
+                    // replay (or a root check if the journal is unavailable).
+                    if let Some(old) = old {
+                        next.push(old.clone());
+                    }
+                    continue;
+                }
+                let gap = lost.remove(root);
+                #[cfg(windows)]
+                if !full
+                    && let Some(old) = old
+                    && let Some((paths, checkpoint)) = ntfs::changes(old, &stop)
+                {
+                    save_cursor |= old.next != checkpoint.next;
+                    changed.extend(paths);
+                    next.push(checkpoint);
+                    continue;
+                }
+                if startup || full || gap || old.is_some() {
+                    changed.push(root.clone());
+                    #[cfg(windows)]
+                    if let Some(checkpoint) = ntfs::checkpoint(root) {
+                        next.push(checkpoint);
+                    }
+                }
+            }
+            // A volume gaining USN access needs a full baseline before its first cursor.
+            // Volumes without a cursor rely on the watcher until restart/manual rebuild.
+            checkpoints = next;
+            if startup || full || periodic {
+                last_check = Instant::now();
             }
         }
+        changed.extend(finished);
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let changed = scanner::minimal_roots(&changed);
-        if !changed.is_empty() || full || requested {
+        changed.retain(|path| !cache_file(path, Some(&location.path)));
+        if !changed.is_empty() || full {
             data.write().unwrap().scanning = true;
             ctx.request_repaint();
-            let generation = writer.begin_scan()?;
-            let cache = writer.location.path.clone();
+            let generation = writer.begin_scan(full)?;
             let mut failure = None;
-            let (skipped, warning) = scan_parallel(&changed, &stop, |mut batch| {
-                batch.retain(|item| !cache_file(&item.path, Some(&cache)));
-                if failure.is_some() {
-                    return;
-                }
-                match writer.insert(batch, generation) {
-                    Ok(state) => publish(&data, &ctx, state),
-                    Err(error) => {
-                        failure = Some(error);
-                        stop.store(true, Ordering::Relaxed);
+            let (changed, skipped, warning) =
+                scanner::update(roots, changed, &stop, |mut batch| {
+                    if failure.is_some() || stop.load(Ordering::Relaxed) {
+                        return;
                     }
-                }
-            });
+                    batch.retain(|item| !cache_file(&item.path, Some(&location.path)));
+                    if batch.is_empty() {
+                        return;
+                    }
+                    match writer.insert(batch, generation) {
+                        Ok(state) => publish(&data, &ctx, state),
+                        Err(error) => {
+                            failure = Some(error);
+                            stop.store(true, Ordering::Relaxed);
+                        }
+                    }
+                });
             if let Some(error) = failure {
                 return Err(error);
             }
             if stop.load(Ordering::Relaxed) {
                 return Ok(());
             }
-            writer.prune(&changed, generation, full || requested, |state| {
+            writer.prune(&changed, generation, full, |state| {
                 publish(&data, &ctx, state)
             })?;
-            publish(&data, &ctx, writer.finish(&roots, &next_checkpoints)?);
+            publish(&data, &ctx, writer.finish(roots, &checkpoints)?);
             let mut index = data.write().unwrap();
             index.scanning = false;
             index.skipped = skipped;
             if !warning.is_empty() {
                 index.warning = warning;
+            } else if full {
+                index.warning.clone_from(&watch_warning);
             }
             ctx.request_repaint();
-        } else if replayed {
-            publish(&data, &ctx, writer.finish(&roots, &next_checkpoints)?);
-            data.write().unwrap().scanning = false;
+        } else {
+            if save_cursor {
+                publish(&data, &ctx, writer.finish(roots, &checkpoints)?);
+            }
+            if startup {
+                data.write().unwrap().scanning = false;
+                ctx.request_repaint();
+            }
         }
-        checkpoints = next_checkpoints;
         startup = false;
         full = false;
     }
@@ -665,24 +819,35 @@ fn maintain(
 }
 
 fn cache_file(path: &Path, cache: Option<&Path>) -> bool {
-    cache.is_some_and(|cache| {
-        let parent = cache.parent();
-        let temporary = parent
-            .and_then(Path::file_name)
-            .is_some_and(|name| name.to_string_lossy().starts_with(".nkg-index-"));
-        if temporary && parent.is_some_and(|parent| path.starts_with(parent)) {
-            return true;
-        }
-        path.parent() == parent
-            && path.file_name().is_some_and(|name| {
-                let name = name.to_string_lossy();
-                let database = cache.file_name().unwrap_or_default().to_string_lossy();
-                name == database
-                    || name.starts_with(&format!("{database}-"))
-                    || matches!(name.as_ref(), "file-index.bin" | "file-index.json")
-                    || name.starts_with(".nkg-index-")
-            })
-    })
+    let Some(cache) = cache else { return false };
+    let parent = cache.parent();
+    if let Some(parent) = parent
+        && parent
+            .file_name()
+            .is_some_and(|n| n.as_encoded_bytes().starts_with(b".nkg-index-"))
+        && path.starts_with(parent)
+    {
+        return true;
+    }
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    let name = name.as_encoded_bytes();
+    let base = cache.file_name().unwrap_or_default().as_encoded_bytes();
+    let sidecar = name.get(base.len()..).is_some_and(|suffix| {
+        (suffix.is_empty()
+            || suffix.eq_ignore_ascii_case(b"-wal")
+            || suffix.eq_ignore_ascii_case(b"-shm")
+            || suffix.eq_ignore_ascii_case(b"-journal"))
+            && name[..base.len()].eq_ignore_ascii_case(base)
+    });
+    (sidecar || name.starts_with(b".nkg-index-"))
+        && (path.parent() == parent
+            || path.parent().zip(parent).is_some_and(|(actual, expected)| {
+                actual
+                    .as_os_str()
+                    .eq_ignore_ascii_case(expected.as_os_str())
+            }))
 }
 
 pub fn local_roots() -> Vec<PathBuf> {
@@ -714,7 +879,7 @@ pub fn local_roots() -> Vec<PathBuf> {
 mod tests {
     use super::*;
 
-    fn wait(engine: &Engine, check: impl Fn(&Index) -> bool) {
+    fn wait(engine: &Engine, mut check: impl FnMut(&Index) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let index = engine.index.read().unwrap();
@@ -742,6 +907,112 @@ mod tests {
             assert!(Instant::now() < deadline, "index workers did not stop");
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    fn completed_scan(cache: &Path) -> Option<(i64, i64)> {
+        crate::backend::user_io(|| {
+            let conn = rusqlite::Connection::open_with_flags(
+                cache,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .map_err(|e| e.to_string())?;
+            conn.query_row(
+                "SELECT generation,dirty,(SELECT count(*) FROM files WHERE seen=state.generation) FROM state WHERE id=1",
+                [],
+                |row| {
+                    let dirty = row.get::<_, bool>(1)?;
+                    Ok((!dirty).then_some((row.get(0)?, row.get(2)?)))
+                },
+            )
+            .map_err(|e| e.to_string())
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn delete_sync_rechecks_partial_failure_replacement_and_success() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("files");
+        let target = root.join("work");
+        let gone = target.join("gone");
+        let survivor = target.join("survivor");
+        let sibling = root.join("work2");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(&gone, b"").unwrap();
+        fs::write(&survivor, b"").unwrap();
+        let cache = temp.path().join(CACHE_NAME);
+        let mut search = GlobalSearch {
+            engine: Some(Engine::start(
+                vec![root.clone()],
+                Some(cache.clone()),
+                egui::Context::default(),
+            )),
+            ..Default::default()
+        };
+        let engine = search.engine.as_ref().unwrap();
+        wait(engine, |i| !i.scanning && i.count == 4);
+        search.begin_delete(&target);
+        fs::remove_file(&gone).unwrap();
+        fs::write(&sibling, b"").unwrap();
+        // A concurrent sibling must be searchable before the operation ends.
+        wait(engine, |i| !i.scanning && i.count == 5);
+        assert!(paths(engine).contains(&sibling));
+        search.finish_delete(&target);
+        wait(engine, |i| !i.scanning && i.count == 4);
+        let actual = paths(engine);
+        assert!(!actual.contains(&gone) && actual.contains(&survivor));
+        assert_eq!(completed_scan(&cache).unwrap().1, 2);
+
+        search.begin_delete(&target);
+        fs::remove_dir_all(&target).unwrap();
+        fs::write(&target, b"replacement").unwrap();
+        search.finish_delete(&target);
+        wait(engine, |i| !i.scanning && i.count == 3);
+        assert!(paths(engine).contains(&target));
+        search.begin_delete(&target);
+        fs::remove_file(&target).unwrap();
+        search.finish_delete(&target);
+        wait(engine, |i| !i.scanning && i.count == 2);
+        assert_eq!(paths(engine), [root, sibling]);
+        shutdown(search.engine.take().unwrap());
+    }
+
+    #[test]
+    fn renaming_a_file_never_reindexes_its_siblings() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("files");
+        let unrelated = root.join("unrelated/deep");
+        fs::create_dir_all(&unrelated).unwrap();
+        for n in 0..256 {
+            fs::write(unrelated.join(n.to_string()), b"").unwrap();
+        }
+        let old = root.join("before.txt");
+        let new = root.join("BEFORE.txt");
+        fs::write(&old, "a").unwrap();
+        let cache = temp.path().join(CACHE_NAME);
+        let engine = Engine::start(
+            vec![root.clone()],
+            Some(cache.clone()),
+            egui::Context::default(),
+        );
+        wait(&engine, |i| !i.scanning && i.count == 260);
+        let (before, _) = completed_scan(&cache).unwrap();
+        fs::rename(&old, &new).unwrap();
+        wait(&engine, |i| {
+            !i.scanning
+                && completed_scan(&cache).is_some_and(|(generation, seen)| {
+                    if generation == before {
+                        return false;
+                    }
+                    // Incremental scans mark every enumerated row, including unchanged rows.
+                    // A parent rescan would touch 260 rows despite producing the same results.
+                    assert_eq!(seen, 1);
+                    true
+                })
+        });
+        let actual = paths(&engine);
+        assert!(actual.contains(&new) && !actual.contains(&old));
+        shutdown(engine);
     }
 
     #[test]
@@ -803,13 +1074,35 @@ mod tests {
             assert!(Instant::now() < deadline, "notifications did not converge");
             thread::sleep(Duration::from_millis(40));
         }
-        let revision = engine.index.read().unwrap().revision;
+        let mut before = 0;
+        wait(&engine, |i| {
+            if !i.scanning
+                && let Some((generation, _)) = completed_scan(&cache)
+            {
+                before = generation;
+                return true;
+            }
+            false
+        });
         engine.rebuild.store(true, Ordering::Relaxed);
-        wait(&engine, |i| i.revision > revision && !i.scanning);
+        wait(&engine, |i| {
+            !i.scanning
+                && !engine.rebuild.load(Ordering::Relaxed)
+                && completed_scan(&cache).is_some_and(|(generation, _)| generation > before)
+        });
         assert_eq!(paths(&engine), expected);
         shutdown(engine);
         fs::write(root.join("offline.txt"), "new while stopped").unwrap();
-        expected.push(root.join("offline.txt"));
+        fs::remove_file(root.join("alias.txt")).unwrap();
+        fs::create_dir(root.join("alias.txt")).unwrap();
+        fs::write(root.join("alias.txt/child"), b"").unwrap();
+        fs::rename(root.join("renamed/deep"), root.join("renamed/DEEP")).unwrap();
+        expected.clear();
+        scan(
+            std::slice::from_ref(&root),
+            &AtomicBool::new(false),
+            |batch| expected.extend(batch.into_iter().map(|i| i.path)),
+        );
         expected.sort();
         let restarted = Engine::start(
             vec![root.clone()],
@@ -834,34 +1127,45 @@ mod tests {
     #[test]
     fn sqlite_cache_and_sidecars_are_not_indexed() {
         let temp = tempfile::tempdir().unwrap();
-        fs::write(
-            temp.path().join("file-index.bin"),
-            "old cache must not be loaded",
-        )
-        .unwrap();
-        fs::write(temp.path().join("keep.txt"), "data").unwrap();
-        let cache = temp.path().join("file-index.sqlite");
+        let mut expected = vec![temp.path().to_owned()];
+        for name in [
+            "file-index.bin",
+            "file-index.json",
+            "file-index.sqlite",
+            "keep.txt",
+        ] {
+            let path = temp.path().join(name);
+            fs::write(&path, "ordinary file").unwrap();
+            expected.push(path);
+        }
+        expected.sort();
+        let cache = temp.path().join(CACHE_NAME);
         let engine = Engine::start(
             vec![temp.path().to_owned()],
             Some(cache.clone()),
             egui::Context::default(),
         );
         wait(&engine, |i| !i.scanning);
-        assert_eq!(
-            paths(&engine),
-            vec![temp.path().to_owned(), temp.path().join("keep.txt")]
-        );
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            assert!(cache_file(
-                &temp.path().join(format!("file-index.sqlite{suffix}")),
+        assert_eq!(paths(&engine), expected);
+        for base in [CACHE_NAME, "custom.sqlite"] {
+            let cache = temp.path().join(base);
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let name = format!("{base}{suffix}");
+                assert!(cache_file(&temp.path().join(&name), Some(&cache)));
+                assert!(!cache_file(
+                    &temp.path().join("nested").join(name),
+                    Some(&cache)
+                ));
+            }
+            assert!(!cache_file(
+                &temp.path().join(format!("{base}-notes")),
                 Some(&cache)
             ));
         }
         shutdown(engine);
-        assert_eq!(
-            fs::read_to_string(temp.path().join("file-index.bin")).unwrap(),
-            "old cache must not be loaded"
-        );
+        for path in &expected[1..] {
+            assert_eq!(fs::read_to_string(path).unwrap(), "ordinary file");
+        }
     }
 
     #[test]
@@ -893,7 +1197,17 @@ mod tests {
             |batch| found.extend(batch.into_iter().map(|item| item.path())),
         );
         found.sort();
-        assert_eq!(found, vec![root, link.clone()]);
+        assert_eq!(found, vec![root.clone(), link.clone()]);
+        // A delayed notification for a child must not bypass the ancestor check.
+        let child = link.join("must-not-be-indexed.txt");
+        let (pruned, skipped, _) = scanner::update(
+            &[root],
+            vec![child.clone()],
+            &AtomicBool::new(false),
+            |_| panic!("followed a junction during incremental update"),
+        );
+        assert_eq!(pruned, vec![child]);
+        assert_eq!(skipped, 0);
         fs::remove_dir(link).unwrap();
         assert!(outside.join("must-not-be-indexed.txt").exists());
     }
@@ -1009,6 +1323,58 @@ mod tests {
     }
 
     #[test]
+    fn compact_hits_round_trip_and_count_keeps_first_page() {
+        use std::os::windows::ffi::OsStringExt;
+        let paths = [
+            PathBuf::from("C:/项目/配置.txt"),
+            PathBuf::from(OsString::from_wide(&[0xd800, 46, 97])),
+        ];
+        let page = Results {
+            ticket: 1,
+            revision: 7,
+            hits: paths.iter().map(|p| Hit::new(p.clone(), false)).collect(),
+            total: 2,
+            ..Default::default()
+        };
+        let wire = serde_json::to_vec(&RemoteEvent::Result(page)).unwrap();
+        let RemoteEvent::Result(page) = serde_json::from_slice(&wire).unwrap() else {
+            panic!()
+        };
+        let (tx, rx) = mpsc::channel();
+        tx.send(page).unwrap();
+        tx.send(Results {
+            ticket: 1,
+            revision: 7,
+            total: 850,
+            complete: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut view = GlobalSearch {
+            open: true,
+            query: "txt".into(),
+            engine: Some(Engine {
+                index: Default::default(),
+                deletions: Default::default(),
+                stop: Default::default(),
+                rebuild: Default::default(),
+                ticket: Arc::new(AtomicU64::new(1)),
+                tx: mpsc::channel().0,
+                rx,
+            }),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |_| {
+            view.show(&ctx);
+        });
+        assert_eq!(view.results.total, 850);
+        assert_eq!(view.results.hits[0].path, paths[0]);
+        assert_eq!(view.results.hits[1].path, paths[1]);
+        assert!(!view.pending);
+    }
+
+    #[test]
     fn modal_focus_results_enter_and_escape() {
         let ctx = egui::Context::default();
         let mut search = GlobalSearch {
@@ -1078,8 +1444,7 @@ pub struct GlobalSearch {
     selected: usize,
     count: usize,
     scanning: bool,
-    skipped: usize,
-    warning: String,
+    failure: String,
 }
 
 pub enum Selection {
@@ -1088,6 +1453,18 @@ pub enum Selection {
 }
 
 impl GlobalSearch {
+    pub fn begin_delete(&self, path: &Path) {
+        if let Some(engine) = &self.engine {
+            engine.deletions.lock().unwrap().set(path.to_owned(), true);
+        }
+    }
+
+    pub fn finish_delete(&self, path: &Path) {
+        if let Some(engine) = &self.engine {
+            engine.deletions.lock().unwrap().set(path.to_owned(), false);
+        }
+    }
+
     pub fn warm(&mut self, cache: Option<PathBuf>, ctx: &egui::Context) {
         if self.engine.is_none() {
             self.engine = Some(Engine::start(local_roots(), cache, ctx.clone()));
@@ -1106,8 +1483,16 @@ impl GlobalSearch {
         }
         let mut action = None;
         if let Some(engine) = &self.engine {
-            while let Ok(results) = engine.rx.try_recv() {
+            while let Ok(mut results) = engine.rx.try_recv() {
                 if results.ticket == engine.ticket.load(Ordering::Relaxed) {
+                    if results.complete
+                        && results.hits.is_empty()
+                        && results.total != 0
+                        && self.results.ticket == results.ticket
+                        && self.results.revision == results.revision
+                    {
+                        results.hits = std::mem::take(&mut self.results.hits);
+                    }
                     self.revision = results.revision;
                     self.pending = !results.complete;
                     self.results = results;
@@ -1117,16 +1502,23 @@ impl GlobalSearch {
             if let Ok(index) = engine.index.try_read() {
                 self.count = index.count;
                 self.scanning = index.scanning;
-                self.skipped = index.skipped;
-                self.warning.clone_from(&index.warning);
+                self.failure.clear();
                 if index.failed {
+                    self.failure.push_str(&index.warning);
                     self.pending = false;
                     self.deadline = None;
                 }
-                if !index.failed && index.revision != self.revision && !self.pending {
-                    self.revision = index.revision;
-                    if !self.query.trim().is_empty() {
-                        self.deadline.get_or_insert_with(Instant::now);
+                if !index.failed
+                    && index.revision > self.revision
+                    && !self.pending
+                    && !self.query.trim().is_empty()
+                {
+                    // Coalesce commits while building. Keystrokes still submit in this frame.
+                    if index.scanning {
+                        self.deadline
+                            .get_or_insert_with(|| Instant::now() + Duration::from_millis(400));
+                    } else {
+                        self.deadline = Some(Instant::now());
                     }
                 }
             }
@@ -1153,7 +1545,6 @@ impl GlobalSearch {
             let input = ui.add(
                 egui::TextEdit::singleline(&mut self.query)
                     .id(egui::Id::new("global-search-input"))
-                    .hint_text("输入文件名或路径，空格分隔多个关键词…")
                     .desired_width(f32::INFINITY),
             );
             if std::mem::take(&mut self.focus) {
@@ -1168,43 +1559,20 @@ impl GlobalSearch {
                 self.selected = 0;
                 self.deadline = (!self.query.trim().is_empty()).then(Instant::now);
             }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if self.scanning {
-                    ui.spinner();
-                }
-                ui.weak(format!(
-                    "{} · 已索引 {} 项 · 跳过 {} 项",
-                    if self.scanning {
-                        "正在核对 / 建立索引，结果可能不完整"
-                    } else {
-                        "本地磁盘 · 文件名与路径"
-                    },
-                    self.count,
-                    self.skipped
-                ));
-            });
-            if !self.warning.is_empty() {
-                ui.colored_label(ui.visuals().warn_fg_color, "部分位置不可用（悬停查看详情）")
-                    .on_hover_text(&self.warning);
+            if !self.failure.is_empty() {
+                ui.colored_label(ui.visuals().error_fg_color, &self.failure);
             }
             ui.separator();
-            let height = (ctx.content_rect().height() - 260.0).clamp(100.0, 480.0);
+            let height = (ctx.content_rect().height() - 180.0).clamp(100.0, 480.0);
             if self.query.trim().is_empty() {
-                ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
-                    ui.centered_and_justified(|ui| {
-                        ui.weak("输入关键词，查找本机文件和文件夹");
-                    });
-                });
+                ui.allocate_space(egui::vec2(ui.available_width(), height));
             } else if self.results.hits.is_empty() {
                 ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
                     ui.centered_and_justified(|ui| {
                         ui.weak(if self.pending || self.deadline.is_some() {
                             "正在搜索…"
-                        } else if self.scanning {
-                            "已索引部分暂无匹配，索引仍在继续…"
                         } else {
-                            "没有匹配的文件或文件夹"
+                            "无匹配"
                         });
                     });
                 });
@@ -1233,8 +1601,12 @@ impl GlobalSearch {
                     scroll.show_rows(ui, 46.0, self.results.hits.len(), |ui, rows| {
                         for row in rows {
                             let hit = &self.results.hits[row];
-                            let title = &hit.title;
-                            let path = &hit.display;
+                            let title = format!(
+                                "{}  {}",
+                                if hit.directory { "文件夹" } else { "文件" },
+                                crate::model::path_name(&hit.path)
+                            );
+                            let path = crate::model::display_path(&hit.path);
                             let (rect, response) = ui.allocate_exact_size(
                                 egui::vec2(ui.available_width(), 46.0),
                                 egui::Sense::click(),
@@ -1268,7 +1640,7 @@ impl GlobalSearch {
                                 egui::Label::new(egui::RichText::new(title).strong()).truncate(),
                             );
                             labels.add(
-                                egui::Label::new(egui::RichText::new(path).small().weak())
+                                egui::Label::new(egui::RichText::new(&path).small().weak())
                                     .truncate(),
                             );
                             let response = response.on_hover_text(path);
@@ -1301,18 +1673,18 @@ impl GlobalSearch {
             }
             ui.separator();
             ui.horizontal(|ui| {
-                ui.weak(format!(
-                    "{}{} 个匹配 · 显示前 {} 项 · {:.1} ms{}",
-                    if self.pending { "至少 " } else { "" },
-                    self.results.total,
-                    self.results.hits.len(),
-                    self.results.elapsed.as_secs_f64() * 1000.0,
-                    if self.pending {
-                        " · 总数统计中"
-                    } else {
-                        ""
-                    }
-                ));
+                if self.scanning {
+                    ui.spinner();
+                }
+                ui.weak(format!("已索引 {} 项", self.count));
+                if !self.query.trim().is_empty() {
+                    ui.weak(format!(
+                        "· {}{} 个匹配 · {:.1} ms",
+                        if self.pending { "≥" } else { "" },
+                        self.results.total,
+                        self.results.elapsed.as_secs_f64() * 1000.0
+                    ));
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add_enabled(
@@ -1328,6 +1700,16 @@ impl GlobalSearch {
         });
         if response.should_close() || action.is_some() {
             self.open = false;
+        }
+        if !self.open {
+            if self.pending
+                && let Some(engine) = &self.engine
+            {
+                engine.ticket.fetch_add(1, Ordering::Relaxed);
+                self.deadline = Some(Instant::now());
+                self.pending = false;
+            }
+            return action;
         }
         if let Some(deadline) = self.deadline {
             if Instant::now() >= deadline {

@@ -45,6 +45,7 @@ enum Icon {
     NewPane,
     Sort,
     Search,
+    DiskUsage,
     Folder,
     NewFolder,
     NewFile,
@@ -66,7 +67,7 @@ enum Icon {
     Asset,
 }
 
-fn paint_chevron(painter: &egui::Painter, center: egui::Pos2, expanded: bool) {
+pub(crate) fn paint_chevron(painter: &egui::Painter, center: egui::Pos2, expanded: bool) {
     let offsets = if expanded {
         [(-3.0, -2.0), (0.0, 2.0), (3.0, -2.0)]
     } else {
@@ -149,6 +150,19 @@ fn paint_icon(painter: &egui::Painter, center: egui::Pos2, icon: Icon, color: Co
                 [center + Vec2::splat(1.5), center + Vec2::splat(6.0)],
                 stroke,
             );
+        }
+        Icon::DiskUsage => {
+            for (x, height) in [(-5.0, 6.0), (0.0, 12.0), (5.0, 9.0)] {
+                let base = center + Vec2::new(x, 6.0);
+                painter.rect_filled(
+                    egui::Rect::from_min_max(
+                        base - Vec2::new(1.6, height),
+                        base + Vec2::new(1.6, 0.0),
+                    ),
+                    0.8,
+                    color,
+                );
+            }
         }
         Icon::Sort => {
             for (y, width) in [(-5.0, 8.0), (0.0, 5.0), (5.0, 2.0)] {
@@ -384,7 +398,7 @@ fn icon_button(ui: &mut egui::Ui, label: &str, icon: Icon, color: Color32) -> eg
 fn tool_button(ui: &mut egui::Ui, icon: Icon, label: &str, size: [f32; 2]) -> egui::Response {
     let framed = matches!(
         icon,
-        Icon::OpenFolder | Icon::NewPane | Icon::Sort | Icon::Search
+        Icon::OpenFolder | Icon::NewPane | Icon::Sort | Icon::Search | Icon::DiskUsage
     );
     let response = ui.add_sized(size, egui::Button::new("").frame(framed));
     response.widget_info(|| {
@@ -462,6 +476,7 @@ pub struct FolderApp {
     cache: DirectoryCache,
     searches: HashMap<u64, crate::search::Search>,
     global_search: crate::global_search::GlobalSearch,
+    disk_usage: crate::disk_usage::DiskUsage,
     actions: Vec<Action>,
     tx: mpsc::Sender<Event>,
     rx: mpsc::Receiver<Event>,
@@ -538,7 +553,7 @@ impl FolderApp {
         global_search.warm(
             error
                 .is_none()
-                .then(|| config.with_file_name("file-index.sqlite")),
+                .then(|| config.with_file_name(crate::global_search::CACHE_NAME)),
             &cc.egui_ctx,
         );
         Self {
@@ -554,6 +569,7 @@ impl FolderApp {
             cache: DirectoryCache::new(cc.egui_ctx.clone()),
             searches: HashMap::new(),
             global_search,
+            disk_usage: Default::default(),
             actions: vec![],
             tx,
             rx,
@@ -623,7 +639,9 @@ impl FolderApp {
                 pane.anchor = None;
                 pane.marquee = None;
             }
-            if search.changed && !search.cancelled() && pane.filter == search.query {
+            // The completion event refreshes panes once. Do not restart recursive
+            // searches for every watcher burst during a large file operation.
+            if !self.busy && search.changed && !search.cancelled() && pane.filter == search.query {
                 pane.rows.clear();
                 pane.marquee = None;
                 pane.selected.clear();
@@ -712,10 +730,18 @@ impl FolderApp {
                 }
                 Event::PickedWorkspace(None) => {}
                 Event::PickedImport(id, paths) => self.actions.push(Action::Import(id, paths)),
-                Event::Progress(message) => self.status = message,
+                Event::Progress(message) => {
+                    self.disk_usage.operation_progress(&message);
+                    self.status = message;
+                }
                 Event::Finished(result) => {
                     self.busy = false;
-                    self.refresh();
+                    if let Some(path) = self.disk_usage.operation_finished(&result) {
+                        self.global_search.finish_delete(&path);
+                        self.refresh_after(Some(&path));
+                    } else {
+                        self.refresh();
+                    }
                     self.message(result);
                 }
                 Event::Opened(result) => {
@@ -735,12 +761,37 @@ impl FolderApp {
     }
 
     fn refresh(&mut self) {
+        self.refresh_after(None);
+    }
+
+    fn refresh_after(&mut self, deletion: Option<&Path>) {
         self.cache.refresh();
+        let deleted = deletion.map(|p| PathBuf::from(display_path(p).to_lowercase()));
         for (_, pane) in self.workspace.dock.iter_all_tabs_mut() {
             if let Some(search) = self.searches.get(&pane.id)
                 && pane.location == search.location
                 && pane.filter == search.query
             {
+                if let Some(path) = &deleted
+                    && !search.changed
+                {
+                    let overlaps = |root: &Path| {
+                        let root = PathBuf::from(display_path(root).to_lowercase());
+                        path.starts_with(&root) || root.starts_with(path)
+                    };
+                    let affected = match &pane.location {
+                        Location::Disk(root) => overlaps(root),
+                        Location::Virtual(id) => self
+                            .workspace
+                            .root
+                            .find(*id)
+                            .is_some_and(|node| node.real_paths().iter().any(|p| overlaps(p))),
+                        Location::Empty => false,
+                    };
+                    if !affected {
+                        continue;
+                    }
+                }
                 pane.rows.clear();
                 pane.marquee = None;
                 pane.selected.clear();
@@ -1395,6 +1446,7 @@ impl FolderApp {
                         "3. 双击虚拟文件，选择打开哪个版本或进入其所在目录。",
                         "4. 拖动面板标签到边缘可停靠分屏；面板右上角也可继续拆分。",
                         "5. 点击箭头展开目录；双击目录进入。只加载已展开目录。",
+                        "顶栏柱状图查看磁盘占用。单击目录展开，双击文件在面板中定位。",
                         "Ctrl+C / X / V：与 Windows 资源管理器互通的文件复制 / 剪切 / 粘贴",
                         "Ctrl+A：选中当前列表 · Ctrl/Shift+点击：多选",
                         "Enter：打开 · Alt+← / →：前进后退 · Backspace：上级",
@@ -1487,8 +1539,11 @@ impl eframe::App for FolderApp {
                 if tool_button(ui, Icon::Search, "全电脑搜索", [30.0, 26.0]).clicked() {
                     let cache = self
                         .writable
-                        .then(|| self.config.with_file_name("file-index.sqlite"));
+                        .then(|| self.config.with_file_name(crate::global_search::CACHE_NAME));
                     self.global_search.open(cache, &ctx);
+                }
+                if tool_button(ui, Icon::DiskUsage, "磁盘占用分析", [30.0, 26.0]).clicked() {
+                    self.disk_usage.open(&ctx);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
@@ -1710,7 +1765,8 @@ impl eframe::App for FolderApp {
             || self.delete.is_some()
             || self.chooser.is_some()
             || self.help
-            || self.global_search.open;
+            || self.global_search.open
+            || self.disk_usage.open;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(ui.visuals().panel_fill))
             .show(ui, |ui| {
@@ -1745,19 +1801,38 @@ impl eframe::App for FolderApp {
             ));
         }
         self.dialogs(&ctx);
+        let mut locate = None;
+        if self.disk_usage.open {
+            let current =
+                self.workspace
+                    .dock
+                    .iter_all_tabs()
+                    .find_map(|(_, pane)| match &pane.location {
+                        Location::Disk(path) if pane.id == self.active => Some(path.as_path()),
+                        _ => None,
+                    });
+            locate = self.disk_usage.show(&ctx, current, self.busy);
+            if let Some((path, operation)) = self.disk_usage.take_operation() {
+                self.global_search.begin_delete(path);
+                self.operation(&ctx, operation);
+            }
+        }
         if let Some(selection) = self.global_search.show(&ctx) {
             use crate::global_search::Selection;
             match selection {
                 Selection::Open(hit) if !hit.directory => self.actions.push(Action::Open(hit.path)),
                 Selection::Open(hit) | Selection::Locate(hit) => {
-                    let id = self.workspace.next_id;
-                    self.workspace.next_id += 1;
-                    let mut pane = Pane::new(id, Location::Empty);
-                    bind_real_path(&mut pane, hit.path, hit.directory);
-                    self.workspace.dock.push_to_focused_leaf(pane);
-                    self.active = id;
+                    locate = Some((hit.path, hit.directory))
                 }
             }
+        }
+        if let Some((path, directory)) = locate {
+            let id = self.workspace.next_id;
+            self.workspace.next_id += 1;
+            let mut pane = Pane::new(id, Location::Empty);
+            bind_real_path(&mut pane, path, directory);
+            self.workspace.dock.push_to_focused_leaf(pane);
+            self.active = id;
         }
         self.act(&ctx);
         let drag_label = ctx
@@ -2671,6 +2746,7 @@ impl TabViewer for Viewer<'_> {
             "{}:{}:{:?}:{}",
             self.cache.revision, self.revision, pane.location, pane.filter
         );
+        let mut reveal = None;
         if searching.is_none() && pane.row_stamp != stamp {
             pane.rows.clear();
             pane.marquee = None;
@@ -2685,11 +2761,11 @@ impl TabViewer for Viewer<'_> {
             );
             let live_keys: HashSet<_> = pane.rows.iter().map(|r| &r.key).collect();
             pane.selected.retain(|key| live_keys.contains(key));
-            if pane
-                .pending_selection
-                .as_ref()
-                .is_some_and(|key| live_keys.contains(key))
+            if let Some(key) = &pane.pending_selection
+                && let Some(index) = pane.rows.iter().position(|row| row.key == *key)
             {
+                reveal = Some(index);
+                pane.anchor = Some(index);
                 pane.selected.insert(pane.pending_selection.take().unwrap());
             }
             pane.row_stamp = stamp;
@@ -2723,7 +2799,7 @@ impl TabViewer for Viewer<'_> {
             },
         );
         let stride = ROW_HEIGHT + ui.spacing().item_spacing.y;
-        let scroll = egui::ScrollArea::vertical()
+        let mut scroll = egui::ScrollArea::vertical()
             .id_salt(("tree", pane.id))
             .scroll_source(
                 egui::scroll_area::ScrollSource::SCROLL_BAR
@@ -2731,6 +2807,10 @@ impl TabViewer for Viewer<'_> {
             )
             .auto_shrink([false, false])
             .max_height(available_height);
+        if let Some(index) = reveal {
+            scroll = scroll
+                .vertical_scroll_offset((index as f32 * stride - available_height * 0.5).max(0.0));
+        }
         let mut list = scroll.show_rows(ui, ROW_HEIGHT, pane.rows.len(), |ui, range| {
             for index in range {
                 let row = pane.rows[index].clone();
@@ -4113,6 +4193,7 @@ mod tests {
             cache: DirectoryCache::new(ctx.clone()),
             searches: HashMap::new(),
             global_search: crate::global_search::GlobalSearch::default(),
+            disk_usage: Default::default(),
             actions: vec![Action::Search(
                 1,
                 Location::Disk(root.clone()),
@@ -4210,6 +4291,18 @@ mod tests {
             files::validate_targets(&app.target_guards(std::slice::from_ref(&path)).unwrap())
                 .is_ok()
         );
+        app.refresh_after(Some(
+            &root.with_file_name("unrelated-project").join("cache"),
+        ));
+        assert!(!app.actions.iter().any(|a| matches!(a, Action::Search(..))));
+        app.refresh_after(Some(&path));
+        assert!(
+            app.actions
+                .iter()
+                .any(|a| matches!(a, Action::Search(1, _, _)))
+        );
+        app.act(&ctx);
+        wait(&mut app, &ctx, 1);
         // Actual application deletion must refresh without waiting for the watcher.
         app.operation(&ctx, Operation::PermanentDelete(vec![path.clone()]));
         wait(&mut app, &ctx, 0);
@@ -4679,6 +4772,66 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn located_file_scrolls_into_view_after_listing_arrives() {
+        let ctx = egui::Context::default();
+        let mut cache = DirectoryCache::new(ctx.clone());
+        let directory = PathBuf::from("C:/project");
+        let mut pane = Pane::new(1, Location::Empty);
+        bind_real_path(&mut pane, directory.join("item-0950"), false);
+        cache.entries.insert(directory.clone(), Listing::Loading);
+        let root = Node {
+            id: 0,
+            name: String::new(),
+            kind: Kind::Folder(vec![]),
+        };
+        let frame = |cache: &mut DirectoryCache, pane: &mut Pane| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(850.0, 540.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    Viewer {
+                        root: &root,
+                        cache,
+                        searches: &HashMap::new(),
+                        revision: 1,
+                        actions: &mut Vec::new(),
+                        active: &mut 1,
+                        modal: false,
+                    }
+                    .ui(ui, pane);
+                },
+            )
+        };
+        frame(&mut cache, &mut pane);
+        assert!(pane.pending_selection.is_some());
+        let entries = (0..1000)
+            .map(|i| {
+                let name = format!("item-{i:04}");
+                files::Entry {
+                    path: directory.join(&name),
+                    name,
+                    modified: None,
+                    directory: false,
+                    link: false,
+                }
+            })
+            .collect();
+        cache.entries.insert(directory, Listing::Ready(entries));
+        cache.revision += 1;
+        let output = frame(&mut cache, &mut pane);
+        assert!(pane.pending_selection.is_none());
+        assert!(pane.selected.contains(&pane.rows[950].key));
+        assert!(output.shapes.iter().any(
+            |shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.job.text == "item-0950")
+        ));
     }
 
     #[test]

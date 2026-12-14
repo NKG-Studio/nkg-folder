@@ -1,7 +1,7 @@
 //! Optional, read-only NTFS acceleration. Unsupported/denied volumes use directory enumeration.
 use super::*;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
         fs::OpenOptionsExt,
@@ -51,6 +51,27 @@ fn control<T>(
     Ok(bytes as usize)
 }
 
+/// Only share subdirectories of a volume that explicitly reports no seek penalty.
+pub(crate) fn parallel(root: &Path) -> bool {
+    let Some(file) = open(root, false) else {
+        return false;
+    };
+    let request = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        ..Default::default()
+    };
+    let mut descriptor = [0u8; size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>()];
+    let penalty = std::mem::offset_of!(DEVICE_SEEK_PENALTY_DESCRIPTOR, IncursSeekPenalty);
+    control(
+        &file,
+        IOCTL_STORAGE_QUERY_PROPERTY,
+        &request,
+        &mut descriptor,
+    )
+    .is_ok_and(|len| len > penalty && descriptor[penalty] == 0)
+}
+
 fn state(root: &Path, file: &fs::File) -> Option<(Checkpoint, i64)> {
     let mut result = [0u8; 80];
     let size = control(file, FSCTL_QUERY_USN_JOURNAL, &[0u8; 0], &mut result).ok()?;
@@ -87,19 +108,17 @@ pub(super) fn checkpoint(root: &Path) -> Option<Checkpoint> {
 }
 
 struct Record {
-    #[cfg(test)]
     id: u64,
     parent: u64,
     reason: u32,
-    #[cfg(test)]
     attributes: u32,
-    #[cfg(test)]
     name: OsString,
 }
 
 fn records(bytes: &[u8]) -> Option<Vec<Record>> {
     let mut offset = 0usize;
     let mut records = Vec::new();
+    let mut chars = Vec::new();
     while offset < bytes.len() {
         let header = bytes.get(offset..offset.checked_add(60)?)?;
         let length = u32::from_le_bytes(header[..4].try_into().ok()?) as usize;
@@ -113,12 +132,17 @@ fn records(bytes: &[u8]) -> Option<Vec<Record>> {
         if start < 60 || !len.is_multiple_of(2) || len == 0 || !start.is_multiple_of(2) {
             return None;
         }
-        let chars: Vec<_> = record
-            .get(start..start.checked_add(len)?)?
-            .chunks_exact(2)
-            .map(|b| u16::from_le_bytes([b[0], b[1]]))
-            .collect();
-        if chars.contains(&0) {
+        chars.clear();
+        chars.extend(
+            record
+                .get(start..start.checked_add(len)?)?
+                .chunks_exact(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]])),
+        );
+        if chars
+            .iter()
+            .any(|&c| matches!(c, 0 | 42 | 47 | 58 | 63 | 92))
+        {
             return None;
         }
         let name = OsString::from_wide(&chars);
@@ -132,13 +156,10 @@ fn records(bytes: &[u8]) -> Option<Vec<Record>> {
             return None;
         }
         records.push(Record {
-            #[cfg(test)]
             id: u64::from_le_bytes(header[8..16].try_into().ok()?),
             parent: u64::from_le_bytes(header[16..24].try_into().ok()?),
             reason: u32::from_le_bytes(header[40..44].try_into().ok()?),
-            #[cfg(test)]
             attributes: u32::from_le_bytes(header[52..56].try_into().ok()?),
-            #[cfg(test)]
             name,
         });
         offset += length;
@@ -146,7 +167,7 @@ fn records(bytes: &[u8]) -> Option<Vec<Record>> {
     Some(records)
 }
 
-fn directory_path(file: &fs::File, id: u64, root: &Path) -> Option<PathBuf> {
+fn directory_path(file: &fs::File, id: u64, root: &Path, path: &mut [u16]) -> Option<PathBuf> {
     let descriptor = FILE_ID_DESCRIPTOR {
         dwSize: std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32,
         Type: FileIdType,
@@ -164,34 +185,98 @@ fn directory_path(file: &fs::File, id: u64, root: &Path) -> Option<PathBuf> {
         .ok()?
     };
     let file = unsafe { fs::File::from_raw_handle(handle.0) };
-    let mut path = vec![0u16; 32768];
     let len = unsafe {
         GetFinalPathNameByHandleW(
             HANDLE(file.as_raw_handle()),
-            &mut path,
+            path,
             GETFINALPATHNAMEBYHANDLE_FLAGS(0),
         )
     } as usize;
     if len == 0 || len >= path.len() {
         return None;
     }
-    path.truncate(len);
-    let path = if path.starts_with(&[92, 92, 63, 92]) {
-        &path[4..]
-    } else {
-        &path
-    };
+    let path = &path[..len];
+    let path = path.strip_prefix(&[92, 92, 63, 92]).unwrap_or(path);
     let path = PathBuf::from(OsString::from_wide(path));
     path.starts_with(root).then_some(path)
 }
 
-/// Replay from the checkpoint taken BEFORE indexing. Rescan affected parent directories,
-/// covering every hard-link name rather than guessing a file's one canonical name.
+/// Keep the two names of a rename separately, including case-only renames. A directory
+/// deletion covers all entries below it even after its file ID can no longer be opened.
+#[derive(Default)]
+struct Changes {
+    // None means reconcile this directory instead of tracking every child.
+    names: HashMap<u64, Option<HashSet<OsString>>>,
+    count: usize,
+}
+
+impl Changes {
+    fn add(&mut self, record: Record) -> Option<()> {
+        // NTFS may report a different link from the one actually added/removed.
+        // Only that case (and unknown/malformed data) needs volume reconciliation.
+        if record.reason & USN_REASON_HARD_LINK_CHANGE != 0 || record.name == "." {
+            return None;
+        }
+        if record.reason & USN_REASON_FILE_DELETE != 0
+            && record.attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0
+        {
+            // The old spelling in its parent covers this entire subtree. Drop
+            // the child set immediately, so the limit counts outstanding paths,
+            // not records in the journal. Unknown parents still fail closed.
+            if let Some(names) = self.names.remove(&record.id) {
+                self.count -= names.map_or(1, |n| n.len());
+            }
+        }
+        let group = self
+            .names
+            .entry(record.parent)
+            .or_insert_with(|| Some(HashSet::new()));
+        if let Some(names) = group {
+            // A very wide directory may be deleted later in this replay. Don't
+            // promote a burst of unrelated changes at the volume root to a scan
+            // of the entire drive (the root is a reserved MFT record).
+            if names.len() >= 4096
+                && record.reason & USN_REASON_FILE_DELETE != 0
+                && (record.parent & 0x0000_ffff_ffff_ffff) >= 16
+            {
+                self.count -= names.len() - 1;
+                *group = None;
+            } else if names.insert(record.name) {
+                self.count += 1;
+            }
+        }
+        (self.count <= 65_536).then_some(())
+    }
+
+    fn resolve(
+        self,
+        stop: &AtomicBool,
+        mut directory: impl FnMut(u64) -> Option<PathBuf>,
+    ) -> Option<Vec<PathBuf>> {
+        let mut paths = Vec::with_capacity(self.count);
+        for (parent, names) in self.names {
+            if stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            let path = directory(parent)?;
+            match names {
+                Some(names) => paths.extend(names.into_iter().map(|name| path.join(name))),
+                None => paths.push(path),
+            }
+        }
+        Some(paths)
+    }
+}
+
+/// Resolve current parent paths once per ID, before committing the pre-scan cursor.
 pub(super) fn changes(old: &Checkpoint, stop: &AtomicBool) -> Option<(Vec<PathBuf>, Checkpoint)> {
     let file = open(&old.root, true)?;
     let (now, first) = state(&old.root, &file)?;
     if !compatible(old, &now, first) {
         return None;
+    }
+    if old.next == now.next {
+        return Some((Vec::new(), now));
     }
     let mask = USN_REASON_FILE_CREATE
         | USN_REASON_FILE_DELETE
@@ -207,7 +292,7 @@ pub(super) fn changes(old: &Checkpoint, stop: &AtomicBool) -> Option<(Vec<PathBu
         ..Default::default()
     };
     let mut buffer = vec![0; 1024 * 1024];
-    let mut parents = HashSet::new();
+    let mut changes = Changes::default();
     while request.StartUsn < now.next {
         if stop.load(Ordering::Relaxed) {
             return None;
@@ -221,31 +306,16 @@ pub(super) fn changes(old: &Checkpoint, stop: &AtomicBool) -> Option<(Vec<PathBu
             return None;
         }
         for record in records(&buffer[8..len])? {
-            // A hard-link change can concern a different directory than the emitted name.
-            // A security/reparse change can change reachability. Reconcile the volume safely.
-            if record.reason
-                & (USN_REASON_HARD_LINK_CHANGE
-                    | USN_REASON_SECURITY_CHANGE
-                    | USN_REASON_REPARSE_POINT_CHANGE)
-                != 0
-            {
+            if changes.add(record).is_none() {
                 return Some((vec![old.root.clone()], now));
             }
-            parents.insert(record.parent);
-        }
-        if parents.len() > 65_536 {
-            return None;
         }
         request.StartUsn = next;
     }
-    let mut paths = Vec::new();
-    for parent in parents {
-        let Some(path) = directory_path(&file, parent, &old.root) else {
-            return Some((vec![old.root.clone()], now));
-        };
-        paths.push(path);
-    }
-    // Resolve paths before recording progress; events since `now` are deliberately replayed again.
+    let mut path = [0u16; 32768];
+    let paths = changes
+        .resolve(stop, |id| directory_path(&file, id, &old.root, &mut path))
+        .unwrap_or_else(|| vec![old.root.clone()]);
     Some((paths, now))
 }
 
@@ -254,109 +324,6 @@ fn compatible(old: &Checkpoint, now: &Checkpoint, first: i64) -> bool {
         && now.journal == old.journal
         && old.next >= first
         && old.next <= now.next
-}
-
-/// MFT accelerates directory discovery, but normal directory enumeration supplies entries:
-/// USN_RECORD contains only one name and cannot by itself preserve all hard-link aliases.
-#[cfg(test)]
-pub(super) fn directories(root: &Path, stop: &AtomicBool) -> Option<Vec<PathBuf>> {
-    let file = open(root, true)?;
-    // Reserved MFT entries, including the volume root, may be absent from enumeration.
-    let root_handle = fs::OpenOptions::new()
-        .access_mode(0)
-        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
-        .open(root)
-        .ok()?;
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    unsafe {
-        GetFileInformationByHandle(HANDLE(root_handle.as_raw_handle()), &mut info).ok()?;
-    }
-    let root_id = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-    let mut request = MFT_ENUM_DATA_V0 {
-        HighUsn: i64::MAX,
-        ..Default::default()
-    };
-    let mut buffer = vec![0; 1024 * 1024];
-    let mut dirs = HashMap::new();
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            return None;
-        }
-        let len = match control(&file, FSCTL_ENUM_USN_DATA, &request, &mut buffer) {
-            Ok(len) => len,
-            Err(error)
-                if error.code() == windows::core::HRESULT::from_win32(ERROR_HANDLE_EOF.0) =>
-            {
-                break;
-            }
-            Err(_) => return None,
-        };
-        if len < 8 || len > buffer.len() {
-            return None;
-        }
-        let next = u64::from_le_bytes(buffer[..8].try_into().ok()?);
-        if next <= request.StartFileReferenceNumber {
-            return None;
-        }
-        for record in records(&buffer[8..len])? {
-            if record.attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
-                dirs.insert(record.id, record);
-            }
-        }
-        request.StartFileReferenceNumber = next;
-    }
-    dirs.insert(
-        root_id,
-        Record {
-            id: root_id,
-            parent: root_id,
-            reason: 0,
-            attributes: FILE_ATTRIBUTE_DIRECTORY.0,
-            name: ".".into(),
-        },
-    );
-    resolve_directories(&dirs, root)
-}
-
-#[cfg(test)]
-fn resolve_directories(dirs: &HashMap<u64, Record>, root: &Path) -> Option<Vec<PathBuf>> {
-    let root_id = *dirs
-        .iter()
-        .find(|(_, record)| record.id == record.parent && record.name == ".")?
-        .0;
-    let mut paths = HashMap::from([(root_id, Some(root.to_owned()))]);
-    for &id in dirs.keys() {
-        let mut chain = Vec::new();
-        let mut seen = HashSet::new();
-        let mut current = id;
-        while !paths.contains_key(&current) {
-            if !seen.insert(current) {
-                return None;
-            }
-            let Some(record) = dirs.get(&current) else {
-                paths.insert(current, None);
-                break;
-            };
-            if record.attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
-                || (record.id & 0x0000_ffff_ffff_ffff) < 16
-            {
-                paths.insert(current, None);
-                break;
-            }
-            chain.push(current);
-            current = record.parent;
-        }
-        for child in chain.into_iter().rev() {
-            let record = &dirs[&child];
-            let path = paths
-                .get(&record.parent)
-                .and_then(|p| p.as_ref())
-                .map(|parent| parent.join(&record.name));
-            paths.insert(child, path);
-        }
-    }
-    Some(paths.into_values().flatten().collect())
 }
 
 #[cfg(test)]
@@ -371,12 +338,17 @@ mod tests {
         let directory = temp.path().join("visible");
         fs::create_dir(&directory).unwrap();
         fs::write(directory.join("source.txt"), "fixture").unwrap();
-        let discovered = directories(root, &AtomicBool::new(false))
-            .expect("MFT directory enumeration unavailable");
-        assert!(
-            discovered.contains(&directory),
-            "MFT omitted the new test directory"
-        );
+        let stop = AtomicBool::new(false);
+        let snapshot = crate::mft::snapshot(root, true, &stop, |_| {})
+            .unwrap()
+            .expect("MFT read unavailable");
+        let mut discovered = false;
+        let source = directory.join("source.txt");
+        snapshot.visit(root, &stop, |path, is_dir| {
+            discovered = !is_dir && path == source;
+            !discovered
+        });
+        assert!(discovered, "MFT omitted the test file");
         let (paths, checkpoint) =
             changes(&before, &AtomicBool::new(false)).expect("USN replay unavailable");
         assert!(
@@ -395,7 +367,92 @@ mod tests {
     }
 
     #[test]
-    fn journal_reset_and_directory_graph_are_safe() {
+    fn replay_scopes_names_and_ignores_unopenable_deleted_parents() {
+        let root = Path::new("C:/test");
+        let mut changes = Changes::default();
+        let record = |id, parent, name: &str, reason| Record {
+            id,
+            parent,
+            name: name.into(),
+            reason,
+            attributes: if id == 23 {
+                FILE_ATTRIBUTE_DIRECTORY.0
+            } else {
+                0
+            },
+        };
+        for r in [
+            record(20, 5, "item", USN_REASON_RENAME_OLD_NAME),
+            record(20, 5, "ITEM", USN_REASON_RENAME_NEW_NAME),
+            record(20, 5, "ITEM", USN_REASON_SECURITY_CHANGE),
+            record(21, 5, "link", USN_REASON_REPARSE_POINT_CHANGE),
+            record(22, 23, "gone", USN_REASON_FILE_DELETE),
+            record(23, 5, "deleted", USN_REASON_FILE_DELETE),
+        ] {
+            changes.add(r).unwrap();
+        }
+        let stop = AtomicBool::new(false);
+        let paths = changes
+            .resolve(&stop, |id| (id == 5).then(|| root.to_owned()))
+            .unwrap();
+        assert_eq!(
+            paths.into_iter().collect::<HashSet<_>>(),
+            HashSet::from(["item", "ITEM", "link", "deleted"].map(|name| root.join(name)))
+        );
+        let mut changes = Changes::default();
+        changes
+            .add(record(20, 99, "unknown", USN_REASON_FILE_CREATE))
+            .unwrap();
+        assert!(changes.resolve(&stop, |_| None).is_none());
+        assert!(
+            Changes::default()
+                .add(record(20, 5, "alias", USN_REASON_HARD_LINK_CHANGE))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn journal_bulk_delete_counts_only_surviving_scopes() {
+        let root = Path::new("C:/");
+        let mut changes = Changes::default();
+        let removed = |id, parent, name: OsString, directory| Record {
+            id,
+            parent,
+            name,
+            reason: USN_REASON_FILE_DELETE,
+            attributes: if directory {
+                FILE_ATTRIBUTE_DIRECTORY.0
+            } else {
+                0
+            },
+        };
+        for n in 0..=65_536 {
+            changes
+                .add(removed(100 + n, 22, n.to_string().into(), false))
+                .unwrap();
+        }
+        changes.add(removed(22, 5, "gone".into(), true)).unwrap();
+        changes.add(removed(24, 5, "other".into(), false)).unwrap();
+        for n in 0..=4096 {
+            changes
+                .add(removed(100_000 + n, 23, n.to_string().into(), false))
+                .unwrap();
+        }
+        let paths = changes
+            .resolve(&AtomicBool::new(false), |id| match id {
+                5 => Some(root.to_owned()),
+                23 => Some(root.join("partial")),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            paths.into_iter().collect::<HashSet<_>>(),
+            HashSet::from(["gone", "other", "partial"].map(|p| root.join(p)))
+        );
+    }
+
+    #[test]
+    fn journal_reset_invalidates_checkpoint() {
         let old = Checkpoint {
             root: PathBuf::from("C:/"),
             volume: 10,
@@ -414,42 +471,6 @@ mod tests {
         now.journal -= 1;
         now.volume += 1;
         assert!(!compatible(&old, &now, 0));
-        let record = |id, parent, name: &str, link| Record {
-            id,
-            parent,
-            name: name.into(),
-            reason: 0,
-            attributes: FILE_ATTRIBUTE_DIRECTORY.0
-                | if link {
-                    FILE_ATTRIBUTE_REPARSE_POINT.0
-                } else {
-                    0
-                },
-        };
-        let mut dirs: HashMap<_, _> = [
-            record(5, 5, ".", false),
-            record(16, 5, "a", false),
-            record(17, 16, "b", false),
-            record(18, 5, "link", true),
-            record(19, 18, "outside", false),
-            record(20, 999, "orphan", false),
-        ]
-        .into_iter()
-        .map(|r| (r.id, r))
-        .collect();
-        let mut paths = resolve_directories(&dirs, &old.root).unwrap();
-        paths.sort();
-        assert_eq!(
-            paths,
-            vec![
-                PathBuf::from("C:/"),
-                PathBuf::from("C:/a"),
-                PathBuf::from("C:/a/b")
-            ]
-        );
-        dirs.insert(21, record(21, 22, "cycle1", false));
-        dirs.insert(22, record(22, 21, "cycle2", false));
-        assert!(resolve_directories(&dirs, &old.root).is_none());
     }
     #[test]
     fn record_validation_and_normal_privilege_fallback() {
@@ -471,7 +492,11 @@ mod tests {
         assert!(records(&record).is_none());
         let temp = tempfile::tempdir().unwrap();
         assert!(checkpoint(temp.path()).is_none());
-        assert!(directories(temp.path(), &AtomicBool::new(false)).is_none());
+        assert!(
+            crate::mft::snapshot(temp.path(), false, &AtomicBool::new(false), |_| {})
+                .unwrap()
+                .is_none()
+        );
         for root in local_roots() {
             if let Some(file) = open(&root, false) {
                 let mut output = vec![0u8; 1024 * 1024];
