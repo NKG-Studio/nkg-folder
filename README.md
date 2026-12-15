@@ -1,6 +1,4 @@
-<p align="center">
-  <img src="assets/app-icon-master.png" alt="NKG Virtual Folder" width="360" />
-</p>
+![Virtual Folder 概念图：四窗并排，跨项目归类，原文件留在原处](docs/assets/concept.webp)
 
 # NKG Virtual Folder
 
