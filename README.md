@@ -1,4 +1,4 @@
-![Virtual Folder 概念图：四窗并排，跨项目归类，原文件留在原处](docs/assets/concept.webp)
+![Virtual Folder：把不同目录里的图片、代码和文档引用到同一个虚拟工作区，原文件留在原处](docs/assets/concept.webp)
 
 # NKG Virtual Folder
 
