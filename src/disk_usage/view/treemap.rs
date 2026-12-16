@@ -2,16 +2,16 @@ use super::*;
 use egui::{Color32, Sense, Stroke, StrokeKind};
 
 const LIMIT: usize = 256;
-const OTHER: Color32 = Color32::from_rgb(78, 91, 110);
+const OTHER: Color32 = Color32::from_rgb(68, 75, 91);
 const COLORS: [Color32; 8] = [
-    Color32::from_rgb(38, 100, 170),
-    Color32::from_rgb(15, 119, 111),
-    Color32::from_rgb(116, 78, 164),
-    Color32::from_rgb(172, 84, 41),
-    Color32::from_rgb(48, 116, 145),
-    Color32::from_rgb(164, 64, 103),
-    Color32::from_rgb(72, 116, 67),
-    Color32::from_rgb(80, 90, 161),
+    Color32::from_rgb(140, 77, 52),
+    Color32::from_rgb(48, 97, 113),
+    Color32::from_rgb(89, 77, 128),
+    Color32::from_rgb(44, 106, 93),
+    Color32::from_rgb(61, 82, 125),
+    Color32::from_rgb(133, 65, 88),
+    Color32::from_rgb(77, 102, 68),
+    Color32::from_rgb(122, 97, 56),
 ];
 
 // Split the longer side near half the cumulative weight. The sorted tail is
@@ -122,7 +122,7 @@ impl TreeView {
             let painter = ui.painter_at(rect);
             if i == n {
                 let response = ui.interact(rect, ui.id().with(("group", id, row)), Sense::click());
-                painter.rect_filled(rect, 3, OTHER);
+                painter.rect_filled(rect, crate::theme::RADIUS, OTHER);
                 if rect.width() > 50. && rect.height() > 20. {
                     painter.text(
                         rect.left_center() + vec2(6., 0.),
@@ -149,7 +149,7 @@ impl TreeView {
             let fill = COLORS[index];
             painter.rect_filled(
                 rect,
-                4,
+                crate::theme::RADIUS,
                 if nested {
                     fill.gamma_multiply(0.55)
                 } else {
@@ -159,7 +159,7 @@ impl TreeView {
             let mut header = rect;
             if nested {
                 header.max.y = rect.top() + 24.;
-                painter.rect_filled(header, 3, fill);
+                painter.rect_filled(header, crate::theme::RADIUS, fill);
             }
             let response =
                 ui.interact(header, ui.id().with(("disk-tile", id, row)), Sense::click());
@@ -182,7 +182,7 @@ impl TreeView {
             entry_menu(response, entry, path, &mut action.locate);
             if header.width() >= 34. && header.height() >= 18. {
                 let large = !nested && rect.width() >= 165. && rect.height() >= 90.;
-                let pad = if large { 11. } else { 5. };
+                let pad = if large { 7. } else { 5. };
                 let label = entry.path.to_string_lossy();
                 let mut text = header;
                 if nested && header.width() >= 140. {
@@ -253,11 +253,11 @@ impl TreeView {
             if selected || hovered {
                 painter.rect_stroke(
                     rect,
-                    4,
+                    crate::theme::RADIUS,
                     Stroke::new(
-                        if selected { 3. } else { 1.5 },
+                        if selected { 2.5 } else { 1.5 },
                         if selected {
-                            Color32::from_rgb(255, 220, 95)
+                            Color32::from_rgb(255, 151, 95)
                         } else {
                             Color32::WHITE
                         },

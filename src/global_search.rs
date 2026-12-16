@@ -1541,10 +1541,12 @@ impl GlobalSearch {
                     }
                 });
             });
-            ui.add_space(8.0);
+            ui.add_space(3.0);
             let input = ui.add(
                 egui::TextEdit::singleline(&mut self.query)
                     .id(egui::Id::new("global-search-input"))
+                    .margin(egui::Margin::symmetric(7, 5))
+                    .hint_text("搜索文件或文件夹…")
                     .desired_width(f32::INFINITY),
             );
             if std::mem::take(&mut self.focus) {
@@ -1565,7 +1567,11 @@ impl GlobalSearch {
             ui.separator();
             let height = (ctx.content_rect().height() - 180.0).clamp(100.0, 480.0);
             if self.query.trim().is_empty() {
-                ui.allocate_space(egui::vec2(ui.available_width(), height));
+                ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
+                    ui.centered_and_justified(|ui| {
+                        ui.weak("输入名称搜索本机文件 · ↑ ↓ 选择 · Enter 打开");
+                    });
+                });
             } else if self.results.hits.is_empty() {
                 ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
                     ui.centered_and_justified(|ui| {
@@ -1614,7 +1620,7 @@ impl GlobalSearch {
                             if self.selected == row || response.hovered() {
                                 ui.painter().rect_filled(
                                     rect,
-                                    3.0,
+                                    crate::theme::RADIUS,
                                     if self.selected == row {
                                         ui.visuals().selection.bg_fill
                                     } else {
@@ -1630,6 +1636,13 @@ impl GlobalSearch {
                                     format!("{title} {path}"),
                                 )
                             });
+                            if self.selected == row {
+                                ui.painter().vline(
+                                    rect.left() + 2.0,
+                                    rect.shrink(6.0).y_range(),
+                                    egui::Stroke::new(2.0, ui.visuals().hyperlink_color),
+                                );
+                            }
                             let mut labels = ui.new_child(
                                 egui::UiBuilder::new()
                                     .max_rect(rect.shrink2(egui::vec2(8.0, 4.0)))
@@ -1689,7 +1702,7 @@ impl GlobalSearch {
                     if ui
                         .add_enabled(
                             !self.results.hits.is_empty(),
-                            egui::Button::new("在面板中定位"),
+                            crate::theme::primary(ui, "在面板中定位"),
                         )
                         .clicked()
                     {

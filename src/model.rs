@@ -404,8 +404,7 @@ impl Workspace {
     pub fn new_pane(&mut self, location: Location) -> u64 {
         let pane_id = self.next_id;
         self.next_id += 1;
-        self.dock
-            .push_to_focused_leaf(Pane::new(pane_id, location));
+        self.dock.push_to_focused_leaf(Pane::new(pane_id, location));
         pane_id
     }
 
@@ -616,7 +615,7 @@ mod tests {
             Workspace::from_bytes(&serde_json::to_vec(&legacy).unwrap())
                 .unwrap()
                 .theme
-                == crate::theme::Theme::Vscode
+                == crate::theme::Theme::default()
         );
     }
 

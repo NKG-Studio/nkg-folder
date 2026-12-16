@@ -1,6 +1,7 @@
 use crate::{
     files::{self, DirectoryCache, Listing, Operation},
     model::{Kind, Location, Node, Pane, Row, SortOrder, Workspace, display_path, path_name},
+    theme::{self, RADIUS},
 };
 use eframe::egui::{self, Color32, Id, RichText, Sense, Vec2};
 use egui_dock::{DockArea, TabViewer};
@@ -17,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const ROW_HEIGHT: f32 = 22.0;
+const ROW_HEIGHT: f32 = 24.0;
 type TargetGuards = Vec<(PathBuf, files::FileIdentity)>;
 
 #[derive(Clone)]
@@ -372,7 +373,7 @@ fn icon_button(ui: &mut egui::Ui, label: &str, icon: Icon, color: Color32) -> eg
     let response = ui.add_sized(
         [width, ROW_HEIGHT],
         egui::Button::new("")
-            .frame(false)
+            .frame_when_inactive(false)
             .sense(Sense::click_and_drag()),
     );
     response.widget_info(|| {
@@ -396,20 +397,24 @@ fn icon_button(ui: &mut egui::Ui, label: &str, icon: Icon, color: Color32) -> eg
 }
 
 fn tool_button(ui: &mut egui::Ui, icon: Icon, label: &str, size: [f32; 2]) -> egui::Response {
-    let framed = matches!(
-        icon,
-        Icon::OpenFolder | Icon::NewPane | Icon::Sort | Icon::Search | Icon::DiskUsage
-    );
-    let response = ui.add_sized(size, egui::Button::new("").frame(framed));
+    let primary = matches!(icon, Icon::OpenFolder);
+    let button = if primary {
+        theme::primary(ui, "")
+    } else {
+        egui::Button::new("").frame_when_inactive(false)
+    };
+    let response = ui.add_sized(size, button);
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
     });
-    paint_icon(
-        ui.painter(),
-        response.rect.center(),
-        icon,
-        ui.visuals().text_color(),
-    );
+    let color = if primary {
+        theme::accent_ink(ui)
+    } else if matches!(icon, Icon::Close) && response.hovered() {
+        Color32::WHITE
+    } else {
+        ui.visuals().text_color()
+    };
+    paint_icon(ui.painter(), response.rect.center(), icon, color);
     response.on_hover_text(label)
 }
 
@@ -471,6 +476,7 @@ struct EditDialog {
 }
 
 pub struct FolderApp {
+    frost: Option<crate::frost::Frost>,
     app_icon: egui::TextureHandle,
     workspace: Workspace,
     cache: DirectoryCache,
@@ -557,6 +563,7 @@ impl FolderApp {
             &cc.egui_ctx,
         );
         Self {
+            frost: cc.gl.as_deref().and_then(crate::frost::Frost::new),
             app_icon: cc.egui_ctx.load_texture(
                 "app-icon",
                 egui::ColorImage::from_rgba_unmultiplied(
@@ -1219,17 +1226,19 @@ impl FolderApp {
                         Edit::RealNew { .. } => "新建空文件",
                     });
                     let edit = ui.add(
-                        egui::TextEdit::singleline(&mut dialog.name).desired_width(f32::INFINITY),
+                        egui::TextEdit::singleline(&mut dialog.name)
+                            .margin(egui::Margin::symmetric(6, 5))
+                            .desired_width(f32::INFINITY),
                     );
                     if dialog.focus {
                         edit.request_focus();
                         dialog.focus = false;
                     }
                     if !dialog.error.is_empty() {
-                        ui.colored_label(Color32::LIGHT_RED, &dialog.error);
+                        ui.colored_label(ui.visuals().error_fg_color, &dialog.error);
                     }
                     ui.horizontal(|ui| {
-                        apply = ui.button("确定").clicked()
+                        apply = ui.add(theme::primary(ui, "确定")).clicked()
                             || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                         if ui.button("取消").clicked()
                             || ui.input(|i| i.key_pressed(egui::Key::Escape))
@@ -1324,7 +1333,10 @@ impl FolderApp {
                 .show(ctx, |ui| {
                     ui.label(format!("将 {} 个真实文件 / 文件夹{}？", paths.len(), title));
                     if permanent {
-                        ui.colored_label(Color32::LIGHT_RED, "不经过回收站，此操作无法撤销。");
+                        ui.colored_label(
+                            ui.visuals().error_fg_color,
+                            "不经过回收站，此操作无法撤销。",
+                        );
                     }
                     egui::ScrollArea::vertical()
                         .max_height(220.0)
@@ -1337,7 +1349,7 @@ impl FolderApp {
                         .add_enabled(
                             !self.busy,
                             egui::Button::new(RichText::new(title).color(if permanent {
-                                Color32::LIGHT_RED
+                                ui.visuals().error_fg_color
                             } else {
                                 ui.visuals().text_color()
                             })),
@@ -1412,7 +1424,7 @@ impl FolderApp {
                                     });
                                 }
                             });
-                        if ui.button("＋ 添加文件").clicked() {
+                        if ui.add(theme::primary(ui, "＋ 添加文件")).clicked() {
                             self.actions.push(Action::PickImport(id, false));
                         }
                         drop_target(ui, id, &mut self.actions);
@@ -1521,92 +1533,113 @@ impl eframe::App for FolderApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.status = "文件操作进行中，请完成后关闭窗口。".into();
         }
-        egui::Panel::top("top").exact_size(36.0).show(ui, |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.image((self.app_icon.id(), Vec2::new(20.0, 20.0)));
-                let title = ui.add(
-                    egui::Label::new(RichText::new("NKG Virtual Folder").size(13.0))
-                        .sense(Sense::click_and_drag()),
-                );
-                drag_title_bar(&title);
-                ui.add_space(12.0);
-                if tool_button(ui, Icon::OpenFolder, "打开目录", [30.0, 26.0]).clicked() {
-                    self.actions.push(Action::PickDirectory);
-                }
-                if tool_button(ui, Icon::NewPane, "新增工作区面板", [30.0, 26.0]).clicked() {
-                    self.actions.push(Action::NewEmptyWorkspace);
-                }
-                if tool_button(ui, Icon::Search, "全电脑搜索", [30.0, 26.0]).clicked() {
-                    let cache = self
-                        .writable
-                        .then(|| self.config.with_file_name(crate::global_search::CACHE_NAME));
-                    self.global_search.open(cache, &ctx);
-                }
-                if tool_button(ui, Icon::DiskUsage, "磁盘占用分析", [30.0, 26.0]).clicked() {
-                    self.disk_usage.open(&ctx);
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    let hover = ui.visuals().widgets.hovered.weak_bg_fill;
-                    ui.visuals_mut().widgets.hovered.weak_bg_fill = Color32::from_rgb(196, 43, 28);
-                    if tool_button(ui, Icon::Close, "关闭", [42.0, 28.0]).clicked() {
-                        if self.busy {
-                            self.status = "文件操作进行中，请完成后关闭窗口。".into();
-                        } else {
-                            self.persist();
-                            if self.save_error.is_none() {
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        self.workspace.theme.background(ui);
+        egui::Panel::top("top")
+            .exact_size(48.0)
+            .show_separator_line(false)
+            .frame(
+                theme::glass(ui)
+                    .inner_margin(egui::Margin::symmetric(7, 4))
+                    .outer_margin(5),
+            )
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.image((self.app_icon.id(), Vec2::splat(23.0)));
+                    let title = ui.add(
+                        egui::Label::new(RichText::new("NKG Virtual Folder").size(15.0).strong())
+                            .sense(Sense::click_and_drag()),
+                    );
+                    drag_title_bar(&title);
+                    ui.add_space(6.0);
+                    if tool_button(ui, Icon::OpenFolder, "打开目录", [28.0; 2]).clicked() {
+                        self.actions.push(Action::PickDirectory);
+                    }
+                    if tool_button(ui, Icon::NewPane, "新增工作区面板", [28.0; 2]).clicked()
+                    {
+                        self.actions.push(Action::NewEmptyWorkspace);
+                    }
+                    if tool_button(ui, Icon::Search, "全电脑搜索", [28.0; 2]).clicked() {
+                        let cache = self
+                            .writable
+                            .then(|| self.config.with_file_name(crate::global_search::CACHE_NAME));
+                        self.global_search.open(cache, &ctx);
+                    }
+                    if tool_button(ui, Icon::DiskUsage, "磁盘占用分析", [28.0; 2]).clicked() {
+                        self.disk_usage.open(&ctx);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        let hover = ui.visuals().widgets.hovered.weak_bg_fill;
+                        ui.visuals_mut().widgets.hovered.weak_bg_fill =
+                            Color32::from_rgb(196, 43, 28);
+                        if tool_button(ui, Icon::Close, "关闭", [34.0, 28.0]).clicked() {
+                            if self.busy {
+                                self.status = "文件操作进行中，请完成后关闭窗口。".into();
+                            } else {
+                                self.persist();
+                                if self.save_error.is_none() {
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
                             }
                         }
-                    }
-                    ui.visuals_mut().widgets.hovered.weak_bg_fill = hover;
-                    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                    if tool_button(
-                        ui,
-                        if maximized {
-                            Icon::Restore
-                        } else {
-                            Icon::Maximize
-                        },
-                        if maximized { "还原" } else { "最大化" },
-                        [42.0, 28.0],
-                    )
-                    .clicked()
-                    {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
-                    }
-                    if tool_button(ui, Icon::Minimize, "最小化", [42.0, 28.0]).clicked() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                    }
-                    if ui.add(egui::Button::new("帮助  ?").frame(false)).clicked() {
-                        self.help = true;
-                    }
-                    ui.add_space(8.0);
-                    let previous = self.workspace.theme;
-                    egui::ComboBox::from_id_salt("theme")
-                        .selected_text(self.workspace.theme.name())
-                        .width(150.0)
-                        .show_ui(ui, |ui| {
-                            for theme in crate::theme::Theme::ALL {
-                                ui.selectable_value(&mut self.workspace.theme, theme, theme.name());
-                            }
-                        });
-                    if previous != self.workspace.theme {
-                        self.workspace.theme.apply(&ctx);
-                    }
-                    let drag = ui.allocate_response(ui.available_size(), Sense::click_and_drag());
-                    drag_title_bar(&drag);
+                        ui.visuals_mut().widgets.hovered.weak_bg_fill = hover;
+                        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                        if tool_button(
+                            ui,
+                            if maximized {
+                                Icon::Restore
+                            } else {
+                                Icon::Maximize
+                            },
+                            if maximized { "还原" } else { "最大化" },
+                            [34.0, 28.0],
+                        )
+                        .clicked()
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                        }
+                        if tool_button(ui, Icon::Minimize, "最小化", [34.0, 28.0]).clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+                        if ui
+                            .add(egui::Button::new("帮助  ?").frame_when_inactive(false))
+                            .clicked()
+                        {
+                            self.help = true;
+                        }
+                        ui.add_space(8.0);
+                        let previous = self.workspace.theme;
+                        egui::ComboBox::from_id_salt("theme")
+                            .selected_text(self.workspace.theme.name())
+                            .width(145.0)
+                            .show_ui(ui, |ui| {
+                                for theme in crate::theme::Theme::ALL {
+                                    ui.selectable_value(
+                                        &mut self.workspace.theme,
+                                        theme,
+                                        theme.name(),
+                                    );
+                                }
+                            });
+                        if previous != self.workspace.theme {
+                            self.workspace.theme.apply(&ctx);
+                        }
+                        let drag =
+                            ui.allocate_response(ui.available_size(), Sense::click_and_drag());
+                        drag_title_bar(&drag);
+                    });
                 });
             });
-        });
         if let Some(error) = &self.save_error {
             egui::Panel::top("save-error").show(ui, |ui| {
-                ui.colored_label(Color32::LIGHT_RED, error);
+                ui.colored_label(ui.visuals().error_fg_color, error);
                 ui.label(format!("配置：{}", display_path(&self.config)));
             });
         }
         egui::Panel::bottom("status")
-            .exact_size(27.0)
+            .exact_size(34.0)
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 3)))
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     if self.busy {
@@ -1615,7 +1648,7 @@ impl eframe::App for FolderApp {
                     ui.add(
                         egui::Label::new(RichText::new(&self.status).size(12.0).color(
                             if self.error {
-                                Color32::LIGHT_RED
+                                ui.visuals().error_fg_color
                             } else {
                                 ui.visuals().weak_text_color()
                             },
@@ -1630,94 +1663,93 @@ impl eframe::App for FolderApp {
                         ));
                         ui.weak(crate::backend::status());
                         if !self.writable {
-                            ui.colored_label(Color32::YELLOW, "配置只读");
+                            ui.colored_label(ui.visuals().warn_fg_color, "配置只读");
                         }
                     });
                 });
             });
         egui::Panel::left("library")
-            .frame(
-                egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(2, 0)),
-            )
-            .default_size(250.0)
-            .min_size(190.0)
+            .frame(theme::glass(ui).inner_margin(6).outer_margin(egui::Margin {
+                left: 5,
+                ..Default::default()
+            }))
+            .show_separator_line(false)
+            .default_size(211.0)
+            .min_size(184.0)
             .resizable(true)
             .show(ui, |ui| {
+                ui.strong("虚拟工作区");
                 let sidebar_height = (ui.available_height() - 12.0).max(1.0);
                 let split_id = Id::new("sidebar-split-ratio");
                 let ratio = ui
                     .ctx()
                     .data(|d| d.get_temp::<f32>(split_id))
-                    .unwrap_or(0.8);
-                let workspace_height = sidebar_height * ratio;
+                    .unwrap_or(0.72);
+                let workspace_height =
+                    (sidebar_height * ratio).clamp(100.0, (sidebar_height - 58.0).max(100.0));
                 let (workspace_rect, _) = ui.allocate_exact_size(
                     Vec2::new(ui.available_width(), workspace_height),
                     Sense::hover(),
                 );
-                ui.scope_builder(
-                    egui::UiBuilder::new().max_rect(workspace_rect.shrink2(Vec2::new(10.0, 14.0))),
-                    |ui| {
-                        egui::Frame::NONE
-                            .inner_margin(egui::Margin::symmetric(6, 0))
-                            .show(ui, |ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.sidebar_filter)
-                                        .hint_text("搜索虚拟工作区…")
-                                        .desired_width(ui.available_width()),
-                                );
-                            });
-                        let query = self.sidebar_filter.trim().to_lowercase();
-                        let filtered = self.sidebar_search.filter(
-                            &self.workspace.root,
-                            &query,
-                            &self.sidebar_open,
-                        );
-                        let root = if query.is_empty() {
-                            Some(&self.workspace.root)
-                        } else {
-                            filtered.as_ref()
-                        };
-                        let expanded = if query.is_empty() {
-                            &mut self.sidebar_open
-                        } else {
-                            &mut self.sidebar_search.expanded
-                        };
-                        let tree_height =
-                            (ui.available_height() - 48.0 - ui.spacing().item_spacing.y).max(0.0);
-                        let tree = egui::ScrollArea::vertical()
-                            .id_salt("library-scroll")
-                            .auto_shrink([false, false])
-                            .max_height(tree_height)
-                            .show(ui, |ui| {
-                                if let Some(Node {
-                                    kind: Kind::Folder(children),
-                                    ..
-                                }) = root
-                                {
-                                    for child in children {
-                                        library_node(ui, child, 0, expanded, &mut self.actions);
-                                    }
-                                } else {
-                                    ui.weak("没有匹配的工作区或引用");
+                ui.scope_builder(egui::UiBuilder::new().max_rect(workspace_rect), |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.sidebar_filter)
+                            .hint_text("搜索虚拟工作区…")
+                            .margin(egui::Margin::symmetric(6, 5))
+                            .desired_width(ui.available_width()),
+                    );
+                    let query = self.sidebar_filter.trim().to_lowercase();
+                    let filtered = self.sidebar_search.filter(
+                        &self.workspace.root,
+                        &query,
+                        &self.sidebar_open,
+                    );
+                    let root = if query.is_empty() {
+                        Some(&self.workspace.root)
+                    } else {
+                        filtered.as_ref()
+                    };
+                    let expanded = if query.is_empty() {
+                        &mut self.sidebar_open
+                    } else {
+                        &mut self.sidebar_search.expanded
+                    };
+                    let tree_height =
+                        (ui.available_height() - 48.0 - ui.spacing().item_spacing.y).max(0.0);
+                    let tree = egui::ScrollArea::vertical()
+                        .id_salt("library-scroll")
+                        .auto_shrink([false, false])
+                        .max_height(tree_height)
+                        .show(ui, |ui| {
+                            if let Some(Node {
+                                kind: Kind::Folder(children),
+                                ..
+                            }) = root
+                            {
+                                for child in children {
+                                    library_node(ui, child, 0, expanded, &mut self.actions);
                                 }
-                            });
-                        let mut blank = tree.inner_rect;
-                        blank.min.y = (blank.top() + tree.content_size.y - tree.state.offset.y)
-                            .clamp(blank.top(), blank.bottom());
-                        workspace_root_drop(ui, blank, &mut self.actions);
-                        let target = egui::Frame::NONE
-                            .inner_margin(egui::Margin::symmetric(6, 0))
-                            .show(ui, |ui| drop_target(ui, 0, &mut self.actions))
-                            .inner;
-                        virtual_menu(&target, &self.workspace.root, &mut self.actions, || {
-                            self.workspace.root.real_paths()
+                            } else {
+                                ui.weak("没有匹配的工作区或引用");
+                            }
                         });
-                    },
+                    let mut blank = tree.inner_rect;
+                    blank.min.y = (blank.top() + tree.content_size.y - tree.state.offset.y)
+                        .clamp(blank.top(), blank.bottom());
+                    workspace_root_drop(ui, blank, &mut self.actions);
+                    let target = drop_target(ui, 0, &mut self.actions);
+                    virtual_menu(&target, &self.workspace.root, &mut self.actions, || {
+                        self.workspace.root.real_paths()
+                    });
+                });
+                let split_rect = egui::Rect::from_min_size(
+                    workspace_rect.left_bottom() + Vec2::new(0.0, 2.0),
+                    Vec2::new(workspace_rect.width(), 8.0),
                 );
-                paint_workspace_border(ui, workspace_rect);
-                let split_rect = egui::Rect::from_min_max(
-                    egui::pos2(workspace_rect.left() + 8.0, workspace_rect.bottom() - 11.0),
-                    egui::pos2(workspace_rect.right() - 8.0, workspace_rect.bottom() - 5.0),
+                ui.painter().hline(
+                    split_rect.x_range(),
+                    split_rect.center().y,
+                    ui.visuals().window_stroke,
                 );
                 let split = ui.interact(split_rect, split_id.with("handle"), Sense::drag());
                 let split = split.on_hover_cursor(egui::CursorIcon::ResizeVertical);
@@ -1733,6 +1765,7 @@ impl eframe::App for FolderApp {
                     ui.ctx().data_mut(|d| d.insert_temp(split_id, ratio));
                 }
                 ui.add_space(8.0);
+                ui.strong("本机位置");
                 egui::ScrollArea::vertical()
                     .id_salt("locations-scroll")
                     .max_height(ui.available_height())
@@ -1768,7 +1801,7 @@ impl eframe::App for FolderApp {
             || self.global_search.open
             || self.disk_usage.open;
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(ui.visuals().panel_fill))
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(6, 0)))
             .show(ui, |ui| {
                 let mut viewer = Viewer {
                     root: &self.workspace.root,
@@ -1779,17 +1812,23 @@ impl eframe::App for FolderApp {
                     active: &mut self.active,
                     modal,
                 };
-                let mut style = egui_dock::Style::from_egui(ui.style().as_ref());
-                style.tab_bar.height = 32.0;
-                style.tab_bar.bg_fill = ui.visuals().panel_fill;
-                style.tab.tab_body.bg_fill = ui.visuals().window_fill;
-                style.tab.tab_body.inner_margin = egui::Margin::same(8);
-                style.separator.width = 4.0;
-                style.separator.color_idle = ui.visuals().panel_fill;
-                style.separator.color_hovered = ui.visuals().hyperlink_color;
+                // Dock calculates each leaf's bounds during layout. Paint the current
+                // frame's glass behind the tabs, including while resizing a split.
+                let backdrop = ui.painter().add(egui::Shape::Noop);
                 DockArea::new(&mut self.workspace.dock)
-                    .style(style)
+                    .style(theme::dock_style(ui))
                     .show_inside(ui, &mut viewer);
+                let frame = theme::glass(ui).inner_margin(0);
+                let panels = self
+                    .workspace
+                    .dock
+                    .main_surface()
+                    .iter()
+                    .filter_map(|node| node.get_leaf())
+                    .filter(|leaf| leaf.rect.is_positive())
+                    .map(|leaf| frame.paint(leaf.rect.shrink(frame.stroke.width)))
+                    .collect();
+                ui.painter().set(backdrop, egui::Shape::Vec(panels));
             });
         if !modal && ctx.input(|i| i.key_pressed(egui::Key::F5)) {
             self.actions.push(Action::Refresh);
@@ -1897,8 +1936,16 @@ impl eframe::App for FolderApp {
         }
         ctx.request_repaint_after(Duration::from_secs(2));
         resize_window_edges(ui);
+        if self.workspace.theme == theme::Theme::Resa
+            && let Some(frost) = &self.frost
+        {
+            frost.composite(&ctx);
+        }
     }
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let (Some(frost), Some(gl)) = (self.frost.take(), gl) {
+            frost.destroy(gl);
+        }
         self.persist();
     }
 }
@@ -2054,7 +2101,7 @@ fn accept_drop(response: &egui::Response, id: u64, actions: &mut Vec<Action>) {
     {
         response.ctx.layer_painter(response.layer_id).rect_stroke(
             response.rect,
-            2,
+            RADIUS,
             egui::Stroke::new(
                 1.0,
                 response
@@ -2091,7 +2138,7 @@ fn accept_disk_drop(response: &egui::Response, destination: &Path, actions: &mut
         });
         response.ctx.layer_painter(response.layer_id).rect_stroke(
             response.rect,
-            2,
+            RADIUS,
             egui::Stroke::new(
                 1.0,
                 response
@@ -2165,7 +2212,7 @@ fn location_tree(
                 }
             }
             Some(Listing::Error(error)) => {
-                ui.colored_label(Color32::LIGHT_RED, error);
+                ui.colored_label(ui.visuals().error_fg_color, error);
             }
             _ => {
                 ui.spinner();
@@ -2217,75 +2264,6 @@ fn filter_workspace(node: &Node, query: &str, expanded: &mut HashSet<u64>) -> Op
     None
 }
 
-fn paint_workspace_border(ui: &egui::Ui, rect: egui::Rect) {
-    let rect = rect.shrink(8.0);
-    let corners = [
-        rect.left_top(),
-        rect.right_top(),
-        rect.right_bottom(),
-        rect.left_bottom(),
-        rect.left_top(),
-    ];
-    let phase = ui.input(|i| (i.time / 10.0).fract()) as f32;
-    let mut mesh = egui::Mesh::default();
-    for (side, pair) in corners.windows(2).enumerate() {
-        // Shared miter offsets join adjacent strips without gaps or overlapping corners.
-        let offsets = [
-            Vec2::new(-1.0, -1.0),
-            Vec2::new(1.0, -1.0),
-            Vec2::new(1.0, 1.0),
-            Vec2::new(-1.0, 1.0),
-            Vec2::new(-1.0, -1.0),
-        ];
-        for step in 0..24 {
-            let color_at = |t: f32| {
-                Color32::from(egui::ecolor::Hsva::new(
-                    (side as f32 / 4.0 + t / 4.0 - phase).rem_euclid(1.0),
-                    0.65,
-                    if ui.visuals().dark_mode { 0.95 } else { 0.75 },
-                    1.0,
-                ))
-            };
-            let start = step as f32 / 24.0;
-            let end = (step + 1) as f32 / 24.0;
-            // Interpolate opacity across the halo, avoiding hard bands around the bright core.
-            let profile = [
-                (-8.0, 0.0),
-                (-5.0, 0.04),
-                (-3.0, 0.12),
-                (-1.0, 0.4),
-                (-0.5, 1.0),
-                (0.5, 1.0),
-                (1.0, 0.4),
-                (3.0, 0.12),
-                (5.0, 0.04),
-                (8.0, 0.0),
-            ];
-            for band in profile.windows(2) {
-                let base = mesh.vertices.len() as u32;
-                for (t, (offset, alpha)) in [
-                    (start, band[0]),
-                    (start, band[1]),
-                    (end, band[1]),
-                    (end, band[0]),
-                ] {
-                    mesh.colored_vertex(
-                        pair[0].lerp(pair[1], t)
-                            + (offsets[side] * (1.0 - t) + offsets[side + 1] * t) * offset,
-                        color_at(t).gamma_multiply(alpha),
-                    );
-                }
-                mesh.add_triangle(base, base + 1, base + 2);
-                mesh.add_triangle(base, base + 2, base + 3);
-            }
-        }
-    }
-    ui.painter().add(egui::Shape::mesh(mesh));
-    if ui.input(|i| i.viewport().focused == Some(true) && i.viewport().minimized != Some(true)) {
-        ui.ctx().request_repaint();
-    }
-}
-
 fn workspace_root_drop(ui: &egui::Ui, rect: egui::Rect, actions: &mut Vec<Action>) {
     let response = ui.interact(rect, ui.id().with("workspace-root-drop"), Sense::hover());
     accept_drop(&response, 0, actions);
@@ -2332,7 +2310,7 @@ fn library_node(
         });
         let painter = ui.painter_at(rect);
         if response.hovered() {
-            painter.rect_filled(rect, 0, ui.visuals().widgets.hovered.bg_fill);
+            painter.rect_filled(rect, RADIUS, ui.visuals().widgets.hovered.weak_bg_fill);
         }
         // Reserve the same chevron/icon/text columns for folders and leaves.
         let x = rect.left() + 5.0 + depth as f32 * 16.0;
@@ -2510,12 +2488,18 @@ impl TabViewer for Viewer<'_> {
             data.get_temp::<(egui::Rect, egui::LayerId)>(Id::new(("tab-underline", pane.id)))
         }) {
             let underline = egui::Rect::from_min_max(
-                egui::pos2(rect.left(), rect.bottom() - 3.0),
-                rect.right_bottom(),
+                egui::pos2(rect.left() + 4.0, rect.bottom() - 2.0),
+                rect.right_bottom() - Vec2::new(4.0, 0.0),
             );
-            ui.ctx()
-                .layer_painter(layer)
-                .rect_filled(underline, 0.0, ui.visuals().hyperlink_color);
+            ui.ctx().layer_painter(layer).rect_filled(
+                underline,
+                1,
+                if *self.active == pane.id {
+                    ui.visuals().hyperlink_color
+                } else {
+                    ui.visuals().window_stroke.color
+                },
+            );
         }
         if pane.location == Location::Empty {
             let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
@@ -2535,12 +2519,14 @@ impl TabViewer for Viewer<'_> {
             *self.active = pane.id;
         }
         ui.horizontal(|ui| {
-            ui.spacing_mut().interact_size = Vec2::splat(22.0);
-            ui.spacing_mut().button_padding = Vec2::new(2.0, 0.0);
-            ui.spacing_mut().item_spacing.x = 2.0;
+            let tool_width = ((ui.available_width() - 100.0) / 7.0).clamp(20.0, 28.0);
+            let tool_size = [tool_width, 28.0];
+            ui.spacing_mut().interact_size = tool_size.into();
+            ui.spacing_mut().button_padding = Vec2::new(4.0, 4.0);
+            ui.spacing_mut().item_spacing.x = 3.0;
             if ui
                 .add_enabled_ui(!pane.history.is_empty(), |ui| {
-                    tool_button(ui, Icon::Back, "后退 Alt+←", [22.0, 22.0])
+                    tool_button(ui, Icon::Back, "后退 Alt+←", tool_size)
                 })
                 .inner
                 .clicked()
@@ -2549,21 +2535,21 @@ impl TabViewer for Viewer<'_> {
             }
             if ui
                 .add_enabled_ui(!pane.forward.is_empty(), |ui| {
-                    tool_button(ui, Icon::Forward, "前进 Alt+→", [22.0, 22.0])
+                    tool_button(ui, Icon::Forward, "前进 Alt+→", tool_size)
                 })
                 .inner
                 .clicked()
             {
                 forward(pane);
             }
-            if tool_button(ui, Icon::Up, "上一级", [22.0, 22.0]).clicked() {
+            if tool_button(ui, Icon::Up, "上一级", tool_size).clicked() {
                 up(pane, self.root);
             }
             for (directory, icon, label) in [
                 (true, Icon::NewFolder, "新建文件夹"),
                 (false, Icon::NewFile, "新建文件"),
             ] {
-                if tool_button(ui, icon, label, [22.0, 22.0]).clicked() {
+                if tool_button(ui, icon, label, tool_size).clicked() {
                     self.actions.push(match &pane.location {
                         Location::Empty => return,
                         Location::Disk(path) => Action::NewReal(path.clone(), directory),
@@ -2578,7 +2564,7 @@ impl TabViewer for Viewer<'_> {
                         ui,
                         Icon::Sort,
                         &format!("排序：{}", pane.sort.label()),
-                        [28.0, 22.0],
+                        tool_size,
                     );
                     egui::Popup::menu(&button).show(|ui| {
                         for order in [SortOrder::Type, SortOrder::Name, SortOrder::Modified] {
@@ -2607,7 +2593,7 @@ impl TabViewer for Viewer<'_> {
                     } else {
                         "展开搜索"
                     },
-                    [28.0, 22.0],
+                    tool_size,
                 )
                 .clicked()
                 {
@@ -2615,15 +2601,15 @@ impl TabViewer for Viewer<'_> {
                     focus_search = pane.search_visible;
                 }
                 ui.allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), 22.0),
+                    Vec2::new(ui.available_width(), 28.0),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| match &pane.location {
                         Location::Empty => {}
                         Location::Disk(_) => {
                             let address = ui.add_sized(
-                                [ui.available_width(), 22.0],
+                                [ui.available_width(), 28.0],
                                 egui::TextEdit::singleline(&mut pane.address)
-                                    .margin(Vec2::new(4.0, 2.0))
+                                    .margin(egui::Margin::symmetric(6, 4))
                                     .desired_width(ui.available_width())
                                     .hint_text("目录路径 · Enter"),
                             );
@@ -2644,26 +2630,13 @@ impl TabViewer for Viewer<'_> {
                                     .map(|n| n.name.as_str())
                                     .unwrap_or("已移除")
                             );
-                            let mut job = egui::text::LayoutJob::default();
-                            let count = text.chars().count().saturating_sub(1).max(1) as f32;
-                            for (index, ch) in text.chars().enumerate() {
-                                let color = Color32::from(egui::ecolor::Hsva::new(
-                                    0.48 + 0.42 * index as f32 / count,
-                                    if ui.visuals().dark_mode { 0.55 } else { 0.85 },
-                                    if ui.visuals().dark_mode { 1.0 } else { 0.6 },
-                                    1.0,
-                                ));
-                                job.append(
-                                    &ch.to_string(),
-                                    0.0,
-                                    egui::TextFormat {
-                                        font_id: egui::FontId::proportional(14.0),
-                                        color,
-                                        ..Default::default()
-                                    },
-                                );
-                            }
-                            ui.add(egui::Label::new(job).truncate()).on_hover_text(text);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&text).color(ui.visuals().hyperlink_color),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(text);
                         }
                     },
                 );
@@ -2674,6 +2647,7 @@ impl TabViewer for Viewer<'_> {
             let response = ui.add(
                 egui::TextEdit::singleline(&mut pane.filter)
                     .hint_text("搜索名称…（含子目录）")
+                    .margin(egui::Margin::symmetric(6, 5))
                     .desired_width(f32::INFINITY),
             );
             if focus_search {
@@ -2704,7 +2678,10 @@ impl TabViewer for Viewer<'_> {
             .filter(|s| s.location == pane.location);
         if let Some(search) = searching {
             if let Some(error) = &search.watch_error {
-                ui.colored_label(Color32::YELLOW, format!("自动刷新不可用，请按 F5：{error}"));
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!("自动刷新不可用，请按 F5：{error}"),
+                );
             }
             ui.horizontal(|ui| {
                 ui.label(
@@ -2736,7 +2713,7 @@ impl TabViewer for Viewer<'_> {
             });
             if search.limited {
                 ui.colored_label(
-                    Color32::YELLOW,
+                    ui.visuals().warn_fg_color,
                     "已达到 100,000 条结果，请缩小搜索范围或关键词。",
                 );
             }
@@ -2779,7 +2756,7 @@ impl TabViewer for Viewer<'_> {
                     });
                 }
                 Some(Listing::Error(error)) => {
-                    ui.colored_label(Color32::LIGHT_RED, error);
+                    ui.colored_label(ui.visuals().error_fg_color, error);
                 }
                 _ => {}
             }
@@ -3328,11 +3305,11 @@ fn draw_row(ui: &mut egui::Ui, row: &Row, selected: bool, expanded: bool) -> egu
     if selected || response.hovered() {
         painter.rect_filled(
             rect,
-            0,
+            RADIUS,
             if selected {
                 ui.visuals().selection.bg_fill
             } else {
-                ui.visuals().widgets.hovered.bg_fill
+                ui.visuals().widgets.hovered.weak_bg_fill
             },
         );
     }
@@ -3489,7 +3466,7 @@ fn real_menu(
         ui.close();
     }
     if ui
-        .button(RichText::new("永久删除…").color(Color32::LIGHT_RED))
+        .button(RichText::new("永久删除…").color(ui.visuals().error_fg_color))
         .clicked()
     {
         actions.push(Action::DeleteReal(paths, true));
@@ -3872,55 +3849,6 @@ mod tests {
     }
 
     #[test]
-    fn workspace_border_animates_within_its_bounds_in_both_themes() {
-        let ctx = egui::Context::default();
-        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), Vec2::new(230.0, 650.0));
-        for theme in [crate::theme::Theme::Light, crate::theme::Theme::Vscode] {
-            theme.apply(&ctx);
-            let mut first = None;
-            for time in [0.0, 2.0] {
-                let output = ctx.run_ui(
-                    egui::RawInput {
-                        time: Some(time),
-                        ..Default::default()
-                    },
-                    |ui| {
-                        paint_workspace_border(ui, rect);
-                    },
-                );
-                let mesh = output
-                    .shapes
-                    .iter()
-                    .find_map(|shape| match &shape.shape {
-                        egui::Shape::Mesh(mesh) => Some(mesh),
-                        _ => None,
-                    })
-                    .unwrap();
-                assert_eq!(mesh.vertices.len(), 3456);
-                for side in 0..4 {
-                    for layer in (0..36).step_by(4) {
-                        let end = side * 864 + 23 * 36 + layer;
-                        let next = ((side + 1) % 4) * 864 + layer;
-                        assert_eq!(mesh.vertices[end + 3].pos, mesh.vertices[next].pos);
-                        assert_eq!(mesh.vertices[end + 2].pos, mesh.vertices[next + 1].pos);
-                        assert_eq!(mesh.vertices[end + 3].color, mesh.vertices[next].color);
-                    }
-                }
-                assert!(
-                    mesh.vertices
-                        .iter()
-                        .all(|v| rect.expand(0.01).contains(v.pos))
-                );
-                let color = mesh.vertices[16].color;
-                if let Some(previous) = first {
-                    assert_ne!(previous, color);
-                }
-                first = Some(color);
-            }
-        }
-    }
-
-    #[test]
     fn sort_modes_preserve_tree_groups_sort_search_results_and_persist() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_path_buf();
@@ -4184,6 +4112,7 @@ mod tests {
         };
         workspace.dock.iter_all_tabs_mut().next().unwrap().1.filter = "match".into();
         let mut app = FolderApp {
+            frost: None,
             app_icon: ctx.load_texture(
                 "test",
                 egui::ColorImage::from_rgba_unmultiplied([1, 1], &[0; 4]),

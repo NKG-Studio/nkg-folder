@@ -6,6 +6,7 @@ mod clipboard;
 mod disk_usage;
 mod drag_drop;
 mod files;
+mod frost;
 mod global_search;
 #[cfg(windows)]
 mod mft;

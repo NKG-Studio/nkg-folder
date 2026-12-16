@@ -409,9 +409,9 @@ impl DiskUsage {
             ui.set_height(inner.y);
             let compact = inner.x < 1050.;
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = if compact { 4. } else { 7. };
+                ui.spacing_mut().item_spacing.x = if compact { 4. } else { 6. };
                 if !compact || self.root.is_none() {
-                    ui.strong("磁盘占用");
+                    ui.heading("磁盘占用");
                 }
                 if let Some(path) = current
                     && ui
@@ -428,11 +428,14 @@ impl DiskUsage {
                 if ui
                     .add_enabled(
                         self.picker.is_none(),
-                        egui::Button::new(if compact {
-                            "目录…"
-                        } else {
-                            "选择目录…"
-                        }),
+                        crate::theme::primary(
+                            ui,
+                            if compact {
+                                "目录…"
+                            } else {
+                                "选择目录…"
+                            },
+                        ),
                     )
                     .clicked()
                 {
@@ -516,38 +519,53 @@ impl DiskUsage {
                             ui.weak("未找到本地磁盘，请选择目录。");
                         }
                         for drive in &self.drives {
-                            ui.group(|ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.heading(display_path(&drive.root));
-                                    if let Some((total, free)) = drive.capacity {
-                                        let used = total.saturating_sub(free);
-                                        ui.add(
-                                            egui::ProgressBar::new(
-                                                used as f32 / total.max(1) as f32,
-                                            )
-                                            .desired_width(175.0)
-                                            .show_percentage(),
+                            egui::Frame::group(ui.style())
+                                .fill(ui.visuals().faint_bg_color)
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.heading(display_path(&drive.root));
+                                        if let Some((total, free)) = drive.capacity {
+                                            let used = total.saturating_sub(free);
+                                            let fraction = used as f32 / total.max(1) as f32;
+                                            ui.scope(|ui| {
+                                                ui.visuals_mut().extreme_bg_color =
+                                                    ui.visuals().text_edit_bg_color();
+                                                ui.add(
+                                                    egui::ProgressBar::new(fraction)
+                                                        .fill(ui.visuals().hyperlink_color)
+                                                        .desired_height(4.0)
+                                                        .corner_radius(2)
+                                                        .desired_width(if compact {
+                                                            96.0
+                                                        } else {
+                                                            160.0
+                                                        }),
+                                                );
+                                            });
+                                            ui.strong(format!("{:.0}%", fraction * 100.0));
+                                            ui.label(format!(
+                                                "已用 {}   /   {}     可用 {}",
+                                                size(used),
+                                                size(total),
+                                                size(free)
+                                            ));
+                                        } else {
+                                            ui.weak("无法获取容量");
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .add(crate::theme::primary(ui, "扫描磁盘"))
+                                                    .clicked()
+                                                {
+                                                    selected = Some(drive.root.clone());
+                                                }
+                                            },
                                         );
-                                        ui.label(format!(
-                                            "已用 {}   /   {}     可用 {}",
-                                            size(used),
-                                            size(total),
-                                            size(free)
-                                        ));
-                                    } else {
-                                        ui.weak("无法获取容量");
-                                    }
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui.button("扫描磁盘").clicked() {
-                                                selected = Some(drive.root.clone());
-                                            }
-                                        },
-                                    );
+                                    });
                                 });
-                            });
                         }
                     });
                 if let Some(path) = selected {
@@ -572,8 +590,13 @@ impl DiskUsage {
                 ui.label("删除目录时会同时删除其中的全部内容，包括图中未显示的项目。");
                 ui.horizontal(|ui| {
                     cancel = ui.button("取消").clicked();
-                    ui.add_enabled(!busy, egui::Button::new("确认永久删除"))
-                        .clicked()
+                    ui.add_enabled(
+                        !busy,
+                        egui::Button::new(
+                            egui::RichText::new("确认永久删除").color(ui.visuals().error_fg_color),
+                        ),
+                    )
+                    .clicked()
                 })
                 .inner
             });
@@ -675,6 +698,8 @@ impl DiskUsage {
         let total = self.tree.count;
         let (header, _) =
             ui.allocate_exact_size(vec2(ui.available_width(), 24.0), egui::Sense::hover());
+        ui.painter()
+            .rect_filled(header, crate::theme::RADIUS, ui.visuals().faint_bg_color);
         let right = header.right() - 18.0;
         let share = "占父目录";
         for (x, label) in [
@@ -732,7 +757,11 @@ impl DiskUsage {
                 let fg = ui.visuals().text_color();
                 let paint = ui.painter();
                 if response.hovered() {
-                    paint.rect_filled(rect, 3, ui.visuals().widgets.hovered.weak_bg_fill);
+                    paint.rect_filled(
+                        rect,
+                        crate::theme::RADIUS,
+                        ui.visuals().widgets.hovered.weak_bg_fill,
+                    );
                 }
                 let x =
                     rect.left() + 12.0 + (depth as f32 * 16.0).min((rect.width() - 570.0).max(0.0));
@@ -740,7 +769,7 @@ impl DiskUsage {
                     crate::app::paint_chevron(paint, pos2(x, y), expanded);
                 }
                 let name = entry.path.to_string_lossy().into_owned();
-                let bar = Rect::from_center_size(pos2(right - 435.0, y), vec2(100.0, 8.0));
+                let bar = Rect::from_center_size(pos2(right - 435.0, y), vec2(100.0, 4.0));
                 let mut name_rect = rect;
                 name_rect.max.x = bar.left() - 6.0;
                 let loading = entry
@@ -761,7 +790,7 @@ impl DiskUsage {
                     FontId::proportional(14.0),
                     if directory { accent } else { fg },
                 );
-                paint.rect_filled(bar, 2, ui.visuals().extreme_bg_color);
+                paint.rect_filled(bar, 2, ui.visuals().text_edit_bg_color());
                 if ratio > 0.0 {
                     paint.rect_filled(
                         Rect::from_min_size(

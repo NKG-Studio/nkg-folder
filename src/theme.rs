@@ -1,9 +1,14 @@
 use eframe::egui::{self, Color32, Stroke};
 use serde::{Deserialize, Serialize};
 
+pub(crate) const RADIUS: egui::CornerRadius = egui::CornerRadius::same(5);
+pub(crate) const TINT: Color32 = Color32::from_rgba_unmultiplied_const(44, 48, 60, 178);
+const INK: Color32 = Color32::from_rgb(23, 24, 29);
+
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Theme {
     #[default]
+    Resa,
     Vscode,
     Mocha,
     Nord,
@@ -11,10 +16,17 @@ pub enum Theme {
 }
 
 impl Theme {
-    pub const ALL: [Self; 4] = [Self::Vscode, Self::Mocha, Self::Nord, Self::Light];
+    pub const ALL: [Self; 5] = [
+        Self::Resa,
+        Self::Vscode,
+        Self::Mocha,
+        Self::Nord,
+        Self::Light,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::Resa => "Resa",
             Self::Vscode => "VS Code 深色",
             Self::Mocha => "Catppuccin Mocha",
             Self::Nord => "Nord",
@@ -25,6 +37,18 @@ impl Theme {
     pub fn apply(self, ctx: &egui::Context) {
         let (base, panel, surface, input, hover, selected, text, muted, accent, border) = match self
         {
+            Self::Resa => (
+                egui::Theme::Dark,
+                0x2c303c,
+                0x2c303c,
+                0x1e212b,
+                0x393e4b,
+                0x503b35,
+                0xebedf4,
+                0x9fa3b1,
+                0xff975f,
+                0xffffff,
+            ),
             Self::Vscode => (
                 egui::Theme::Dark,
                 0x181818,
@@ -86,14 +110,38 @@ impl Theme {
         let v = &mut style.visuals;
         v.override_text_color = Some(rgb(text));
         v.weak_text_color = Some(rgb(muted));
-        v.panel_fill = rgb(panel);
+        v.panel_fill = if self == Self::Resa { TINT } else { rgb(panel) };
         v.window_fill = rgb(surface);
-        v.extreme_bg_color = rgb(input);
-        v.faint_bg_color = rgb(surface);
+        v.text_edit_bg_color = Some(rgb(input));
+        // egui_dock draws its own horizontal bar with extreme_bg_color and
+        // WidgetVisuals::bg_fill; buttons use weak_bg_fill independently.
+        v.extreme_bg_color = Color32::TRANSPARENT;
+        v.faint_bg_color = rgb(text).gamma_multiply(0.04);
         v.hyperlink_color = rgb(accent);
         v.selection.bg_fill = rgb(selected);
         v.selection.stroke = Stroke::new(1.0, rgb(accent));
-        v.window_stroke = Stroke::new(1.0, rgb(border));
+        v.window_stroke = Stroke::new(
+            1.0,
+            if self == Self::Resa {
+                Color32::from_white_alpha(37)
+            } else {
+                rgb(border)
+            },
+        );
+        v.window_corner_radius = RADIUS;
+        v.menu_corner_radius = RADIUS;
+        v.window_shadow = egui::epaint::Shadow {
+            offset: [0, 3],
+            blur: 12,
+            spread: 0,
+            color: Color32::from_black_alpha(if v.dark_mode { 48 } else { 20 }),
+        };
+        v.popup_shadow = v.window_shadow;
+        v.text_cursor.stroke.color = rgb(accent);
+        if v.dark_mode {
+            v.error_fg_color = Color32::from_rgb(255, 135, 139);
+            v.warn_fg_color = Color32::from_rgb(255, 204, 122);
+        }
         for w in [
             &mut v.widgets.noninteractive,
             &mut v.widgets.inactive,
@@ -101,21 +149,48 @@ impl Theme {
             &mut v.widgets.active,
             &mut v.widgets.open,
         ] {
-            w.corner_radius = egui::CornerRadius::same(3);
-            w.bg_stroke = Stroke::new(1.0, rgb(border));
+            w.corner_radius = RADIUS;
+            w.expansion = 0.0;
+            w.bg_stroke = v.window_stroke;
             w.fg_stroke = Stroke::new(1.0, rgb(text));
             w.bg_fill = rgb(input);
             w.weak_bg_fill = Color32::TRANSPARENT;
         }
         v.widgets.noninteractive.bg_fill = rgb(surface);
-        v.widgets.hovered.bg_fill = rgb(hover);
+        v.widgets.inactive.weak_bg_fill = v.faint_bg_color;
+        v.widgets.open.weak_bg_fill = rgb(selected);
+        v.widgets.hovered.bg_stroke.color = rgb(accent).gamma_multiply(0.65);
         v.widgets.hovered.weak_bg_fill = rgb(hover);
-        v.widgets.active.bg_fill = rgb(selected);
+        let scroll = &mut style.spacing.scroll;
+        scroll.floating = true;
+        scroll.foreground_color = true;
+        scroll.bar_width = 7.0;
+        scroll.floating_width = 5.0;
+        scroll.floating_allocated_width = 5.0;
+        scroll.handle_min_length = 20.0;
+        scroll.dormant_background_opacity = 0.0;
+        scroll.active_background_opacity = 0.0;
+        scroll.interact_background_opacity = 0.0;
+        scroll.dormant_handle_opacity = 0.35;
+        scroll.active_handle_opacity = 0.48;
+        scroll.interact_handle_opacity = 0.76;
+        v.widgets.inactive.bg_fill = rgb(text).gamma_multiply(scroll.dormant_handle_opacity);
+        v.widgets.hovered.bg_fill = rgb(text).gamma_multiply(scroll.interact_handle_opacity);
+        v.widgets.active.bg_fill = v.widgets.hovered.bg_fill;
         v.widgets.active.weak_bg_fill = rgb(selected);
         v.widgets.active.bg_stroke.color = rgb(accent);
-        style.spacing.item_spacing = egui::vec2(7.0, 4.0);
-        style.spacing.button_padding = egui::vec2(8.0, 4.0);
-        style.spacing.interact_size.y = 25.0;
+        style.spacing.item_spacing = egui::vec2(5.0, 4.0);
+        style.spacing.button_padding = egui::vec2(7.0, 4.0);
+        style.spacing.interact_size = egui::vec2(28.0, 28.0);
+        style.spacing.window_margin = egui::Margin::same(7);
+        style.spacing.menu_margin = egui::Margin::same(7);
+        style.spacing.icon_width = 17.0;
+        style
+            .text_styles
+            .insert(egui::TextStyle::Heading, egui::FontId::proportional(17.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
         for text_style in [egui::TextStyle::Body, egui::TextStyle::Button] {
             style
                 .text_styles
@@ -124,4 +199,66 @@ impl Theme {
         ctx.set_theme(base);
         ctx.set_style_of(base, style);
     }
+
+    pub(crate) fn background(self, ui: &egui::Ui) {
+        let rect = ui.ctx().viewport_rect();
+        if self != Self::Resa {
+            ui.painter()
+                .rect_filled(rect, 0, ui.visuals().text_edit_bg_color());
+            return;
+        }
+        let mut mesh = egui::Mesh::default();
+        for (pos, color) in [
+            (rect.left_top(), Color32::from_rgb(54, 49, 61)),
+            (rect.right_top(), Color32::from_rgb(29, 43, 58)),
+            (rect.left_bottom(), Color32::from_rgb(24, 34, 45)),
+            (rect.right_bottom(), Color32::from_rgb(30, 27, 36)),
+            (rect.center(), INK),
+        ] {
+            mesh.colored_vertex(pos, color);
+        }
+        mesh.indices.extend([0, 1, 4, 1, 3, 4, 3, 2, 4, 2, 0, 4]);
+        ui.painter().add(mesh);
+    }
+}
+
+pub(crate) fn glass(ui: &egui::Ui) -> egui::Frame {
+    egui::Frame::window(ui.style()).fill(ui.visuals().panel_fill)
+}
+
+pub(crate) fn accent_ink(ui: &egui::Ui) -> Color32 {
+    if ui.visuals().dark_mode {
+        INK
+    } else {
+        Color32::WHITE
+    }
+}
+
+pub(crate) fn primary(ui: &egui::Ui, label: &str) -> egui::Button<'static> {
+    egui::Button::new(egui::RichText::new(label).color(accent_ink(ui)))
+        .fill(ui.visuals().hyperlink_color)
+        .stroke(Stroke::NONE)
+}
+
+pub(crate) fn dock_style(ui: &egui::Ui) -> egui_dock::Style {
+    let v = ui.visuals();
+    let mut style = egui_dock::Style::from_egui(ui.style());
+    style.tab_bar.height = 32.0;
+    style.tab_bar.corner_radius = RADIUS;
+    style.tab_bar.bg_fill = Color32::TRANSPARENT;
+    style.tab.tab_body.bg_fill = Color32::TRANSPARENT;
+    style.tab.tab_body.stroke = Stroke::NONE;
+    style.tab.tab_body.inner_margin = egui::Margin::same(6);
+    style.tab.inactive.bg_fill = Color32::TRANSPARENT;
+    style.tab.inactive.outline_color = Color32::TRANSPARENT;
+    style.tab.inactive.text_color = v.weak_text_color();
+    style.tab.active.bg_fill = v.faint_bg_color;
+    style.tab.focused.bg_fill = v.selection.bg_fill;
+    style.tab.focused.text_color = v.hyperlink_color;
+    style.tab.hovered.bg_fill = v.widgets.hovered.weak_bg_fill;
+    style.separator.width = 6.0;
+    style.separator.color_idle = Color32::TRANSPARENT;
+    style.separator.color_hovered = v.hyperlink_color;
+    style.separator.color_dragged = v.hyperlink_color;
+    style
 }
