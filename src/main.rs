@@ -11,6 +11,7 @@ mod global_search;
 #[cfg(windows)]
 mod mft;
 mod model;
+mod scroll;
 mod search;
 mod shell_menu;
 mod sync;

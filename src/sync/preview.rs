@@ -1,3 +1,4 @@
+use crate::scroll::Floating;
 use crate::theme;
 use anyhow::{Context as _, Result, bail, ensure};
 use egui::{
@@ -253,7 +254,8 @@ impl Picture {
             .id_salt("preview-image")
             .auto_shrink([false; 2])
             .min_scrolled_height(0.)
-            .show_viewport(ui, |ui, viewport| {
+            .overlay(ui)
+            .show_viewport(|ui, viewport| {
                 let (rect, _) = ui.allocate_exact_size(size.max(viewport.size()), Sense::hover());
                 ui.painter()
                     .rect_filled(rect, theme::RADIUS, ui.visuals().text_edit_bg_color());
@@ -347,7 +349,7 @@ impl Rows {
         if self.offsets.is_empty() {
             scroll = scroll.vertical_scroll_offset(0.);
         }
-        scroll.show_viewport(ui, |ui, viewport| {
+        scroll.overlay(ui).show_viewport(|ui, viewport| {
             ui.spacing_mut().item_spacing.y = 0.;
             let offsets = &mut self.offsets;
             if self.width != ui.available_width() || offsets.is_empty() {

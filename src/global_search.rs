@@ -1,4 +1,5 @@
 //! Local filename/path index. Disk I/O and matching never run on the UI thread.
+use crate::scroll::Floating;
 use eframe::egui;
 #[cfg(not(windows))]
 use notify::{EventKind, RecursiveMode, Watcher};
@@ -1649,81 +1650,84 @@ impl GlobalSearch {
                                 .max(0.0),
                         );
                     }
-                    scroll.show_rows(ui, 46.0, self.results.hits.len(), |ui, rows| {
-                        for row in rows {
-                            let hit = &self.results.hits[row];
-                            let title = format!(
-                                "{}  {}",
-                                if hit.directory { "文件夹" } else { "文件" },
-                                crate::model::path_name(&hit.path)
-                            );
-                            let path = crate::model::display_path(&hit.path);
-                            let (rect, response) = ui.allocate_exact_size(
-                                egui::vec2(ui.available_width(), 46.0),
-                                egui::Sense::click(),
-                            );
-                            if self.selected == row || response.hovered() {
-                                ui.painter().rect_filled(
-                                    rect,
-                                    crate::theme::RADIUS,
-                                    if self.selected == row {
-                                        ui.visuals().selection.bg_fill
-                                    } else {
-                                        ui.visuals().widgets.hovered.weak_bg_fill
-                                    },
+                    scroll
+                        .overlay(ui)
+                        .show_rows(46.0, self.results.hits.len(), |ui, rows| {
+                            for row in rows {
+                                let hit = &self.results.hits[row];
+                                let title = format!(
+                                    "{}  {}",
+                                    if hit.directory { "文件夹" } else { "文件" },
+                                    crate::model::path_name(&hit.path)
                                 );
-                            }
-                            response.widget_info(|| {
-                                egui::WidgetInfo::selected(
-                                    egui::WidgetType::SelectableLabel,
-                                    ui.is_enabled(),
-                                    self.selected == row,
-                                    format!("{title} {path}"),
-                                )
-                            });
-                            if self.selected == row {
-                                ui.painter().vline(
-                                    rect.left() + 2.0,
-                                    rect.shrink(6.0).y_range(),
-                                    egui::Stroke::new(2.0, ui.visuals().hyperlink_color),
+                                let path = crate::model::display_path(&hit.path);
+                                let (rect, response) = ui.allocate_exact_size(
+                                    egui::vec2(ui.available_width(), 46.0),
+                                    egui::Sense::click(),
                                 );
-                            }
-                            let mut labels = ui.new_child(
-                                egui::UiBuilder::new()
-                                    .max_rect(rect.shrink2(egui::vec2(8.0, 4.0)))
-                                    .layout(egui::Layout::top_down(egui::Align::Min)),
-                            );
-                            labels.spacing_mut().item_spacing.y = 2.0;
-                            labels.add(
-                                egui::Label::new(egui::RichText::new(title).strong()).truncate(),
-                            );
-                            labels.add(
-                                egui::Label::new(egui::RichText::new(&path).small().weak())
-                                    .truncate(),
-                            );
-                            let response = response.on_hover_text(path);
-                            if response.clicked() {
-                                self.selected = row;
-                            }
-                            if response.double_clicked() {
-                                action = Some(Selection::Open(hit.clone()));
-                            }
-                            response.context_menu(|ui| {
-                                if ui.button("打开").clicked() {
+                                if self.selected == row || response.hovered() {
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        crate::theme::RADIUS,
+                                        if self.selected == row {
+                                            ui.visuals().selection.bg_fill
+                                        } else {
+                                            ui.visuals().widgets.hovered.weak_bg_fill
+                                        },
+                                    );
+                                }
+                                response.widget_info(|| {
+                                    egui::WidgetInfo::selected(
+                                        egui::WidgetType::SelectableLabel,
+                                        ui.is_enabled(),
+                                        self.selected == row,
+                                        format!("{title} {path}"),
+                                    )
+                                });
+                                if self.selected == row {
+                                    ui.painter().vline(
+                                        rect.left() + 2.0,
+                                        rect.shrink(6.0).y_range(),
+                                        egui::Stroke::new(2.0, ui.visuals().hyperlink_color),
+                                    );
+                                }
+                                let mut labels = ui.new_child(
+                                    egui::UiBuilder::new()
+                                        .max_rect(rect.shrink2(egui::vec2(8.0, 4.0)))
+                                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                                );
+                                labels.spacing_mut().item_spacing.y = 2.0;
+                                labels.add(
+                                    egui::Label::new(egui::RichText::new(title).strong())
+                                        .truncate(),
+                                );
+                                labels.add(
+                                    egui::Label::new(egui::RichText::new(&path).small().weak())
+                                        .truncate(),
+                                );
+                                let response = response.on_hover_text(path);
+                                if response.clicked() {
+                                    self.selected = row;
+                                }
+                                if response.double_clicked() {
                                     action = Some(Selection::Open(hit.clone()));
-                                    ui.close();
                                 }
-                                if ui.button("在面板中定位").clicked() {
-                                    action = Some(Selection::Locate(hit.clone()));
-                                    ui.close();
-                                }
-                                if ui.button("复制路径").clicked() {
-                                    ui.ctx().copy_text(crate::model::display_path(&hit.path));
-                                    ui.close();
-                                }
-                            });
-                        }
-                    });
+                                response.context_menu(|ui| {
+                                    if ui.button("打开").clicked() {
+                                        action = Some(Selection::Open(hit.clone()));
+                                        ui.close();
+                                    }
+                                    if ui.button("在面板中定位").clicked() {
+                                        action = Some(Selection::Locate(hit.clone()));
+                                        ui.close();
+                                    }
+                                    if ui.button("复制路径").clicked() {
+                                        ui.ctx().copy_text(crate::model::display_path(&hit.path));
+                                        ui.close();
+                                    }
+                                });
+                            }
+                        });
                 });
                 if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     action = Some(Selection::Open(self.results.hits[self.selected].clone()));

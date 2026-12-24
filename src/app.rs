@@ -1,6 +1,7 @@
 use crate::{
     files::{self, DirectoryCache, Listing, Operation},
     model::{Kind, Location, Node, Pane, Row, SortOrder, Workspace, display_path, path_name},
+    scroll::{self, Floating, TabBounds},
     theme::{self, RADIUS},
 };
 use eframe::egui::{self, Color32, Id, RichText, Sense, Vec2};
@@ -1493,7 +1494,8 @@ impl FolderApp {
                     }
                     egui::ScrollArea::vertical()
                         .max_height(220.0)
-                        .show(ui, |ui| {
+                        .overlay(ui)
+                        .show(|ui| {
                             for path in &paths {
                                 ui.label(display_path(path));
                             }
@@ -1551,7 +1553,8 @@ impl FolderApp {
                         }
                         egui::ScrollArea::vertical()
                             .max_height(400.0)
-                            .show(ui, |ui| {
+                            .overlay(ui)
+                            .show(|ui| {
                                 for (index, path) in paths.iter().enumerate() {
                                     egui::Frame::group(ui.style()).show(ui, |ui| {
                                         ui.label(RichText::new(path_name(path)).strong());
@@ -1946,7 +1949,8 @@ impl FolderApp {
                         .id_salt("library-scroll")
                         .auto_shrink([false, false])
                         .max_height(tree_height)
-                        .show(ui, |ui| {
+                        .overlay(ui)
+                        .show(|ui| {
                             if let Some(Node {
                                 kind: Kind::Folder(children),
                                 ..
@@ -1995,7 +1999,8 @@ impl FolderApp {
                 egui::ScrollArea::vertical()
                     .id_salt("locations-scroll")
                     .max_height(ui.available_height())
-                    .show(ui, |ui| {
+                    .overlay(ui)
+                    .show(|ui| {
                         if let Some(home) = std::env::var_os("USERPROFILE") {
                             location_tree(
                                 ui,
@@ -2044,6 +2049,7 @@ impl FolderApp {
                 DockArea::new(&mut self.workspace.dock)
                     .style(theme::dock_style(ui))
                     .show_inside(ui, &mut viewer);
+                scroll::tabs(ui, &mut self.workspace.dock);
                 let frame = theme::glass(ui).inner_margin(0);
                 let panels = self
                     .workspace
@@ -2694,8 +2700,12 @@ impl TabViewer for Viewer<'_> {
     fn on_tab_button(&mut self, pane: &mut Pane, response: &egui::Response) {
         response.ctx.data_mut(|data| {
             data.insert_temp(
-                Id::new(("tab-underline", pane.id)),
-                (response.interact_rect, response.layer_id),
+                Id::new(("tab-bounds", pane.id)),
+                TabBounds {
+                    rect: response.rect,
+                    clipped: response.interact_rect,
+                    layer: response.layer_id,
+                },
             );
         });
         if response.clicked() {
@@ -2704,9 +2714,15 @@ impl TabViewer for Viewer<'_> {
     }
     fn ui(&mut self, ui: &mut egui::Ui, pane: &mut Pane) {
         // Dock calls ui only for the selected tab in each visible pane.
-        if let Some((rect, layer)) = ui.ctx().data(|data| {
-            data.get_temp::<(egui::Rect, egui::LayerId)>(Id::new(("tab-underline", pane.id)))
-        }) {
+        if let Some(TabBounds {
+            clipped: rect,
+            layer,
+            ..
+        }) = ui
+            .ctx()
+            .data(|data| data.get_temp::<TabBounds>(Id::new(("tab-bounds", pane.id))))
+            && rect.is_positive()
+        {
             let underline = egui::Rect::from_min_max(
                 egui::pos2(rect.left() + 4.0, rect.bottom() - 2.0),
                 rect.right_bottom() - Vec2::new(4.0, 0.0),
@@ -2971,110 +2987,112 @@ impl TabViewer for Viewer<'_> {
             scroll = scroll
                 .vertical_scroll_offset((index as f32 * stride - available_height * 0.5).max(0.0));
         }
-        let mut list = scroll.show_rows(ui, ROW_HEIGHT, pane.rows.len(), |ui, range| {
-            for index in range {
-                let row = pane.rows[index].clone();
-                let response = tree_row(
-                    ui,
-                    TreeRow {
-                        name: &row.name,
-                        directory: row.directory,
-                        depth: row.depth,
-                        virtual_file: row.virtual_file,
-                    },
-                    pane.selected.contains(&row.key),
-                    pane.expanded.contains(&row.key),
-                    0.0,
-                )
-                .on_hover_text(&row.detail);
-                if response.clicked() {
-                    let modifiers = ui.input(|i| i.modifiers);
-                    if row.directory
-                        && response.interact_pointer_pos().is_some_and(|p| {
-                            p.x < response.rect.left() + row.depth as f32 * 16.0 + 21.0
-                        })
-                    {
-                        toggle(pane, &row.key);
-                    } else if modifiers.shift {
-                        let anchor = pane
-                            .anchor
-                            .unwrap_or(index)
-                            .min(pane.rows.len().saturating_sub(1));
-                        if !modifiers.ctrl {
-                            pane.selected.clear();
+        let mut list = scroll
+            .overlay(ui)
+            .show_rows(ROW_HEIGHT, pane.rows.len(), |ui, range| {
+                for index in range {
+                    let row = pane.rows[index].clone();
+                    let response = tree_row(
+                        ui,
+                        TreeRow {
+                            name: &row.name,
+                            directory: row.directory,
+                            depth: row.depth,
+                            virtual_file: row.virtual_file,
+                        },
+                        pane.selected.contains(&row.key),
+                        pane.expanded.contains(&row.key),
+                        0.0,
+                    )
+                    .on_hover_text(&row.detail);
+                    if response.clicked() {
+                        let modifiers = ui.input(|i| i.modifiers);
+                        if row.directory
+                            && response.interact_pointer_pos().is_some_and(|p| {
+                                p.x < response.rect.left() + row.depth as f32 * 16.0 + 21.0
+                            })
+                        {
+                            toggle(pane, &row.key);
+                        } else if modifiers.shift {
+                            let anchor = pane
+                                .anchor
+                                .unwrap_or(index)
+                                .min(pane.rows.len().saturating_sub(1));
+                            if !modifiers.ctrl {
+                                pane.selected.clear();
+                            }
+                            for r in &pane.rows[anchor.min(index)..=anchor.max(index)] {
+                                pane.selected.insert(r.key.clone());
+                            }
+                        } else {
+                            if !modifiers.ctrl {
+                                pane.selected.clear();
+                            }
+                            if !pane.selected.insert(row.key.clone()) && modifiers.ctrl {
+                                pane.selected.remove(&row.key);
+                            }
+                            pane.anchor = Some(index);
                         }
-                        for r in &pane.rows[anchor.min(index)..=anchor.max(index)] {
-                            pane.selected.insert(r.key.clone());
-                        }
-                    } else {
-                        if !modifiers.ctrl {
-                            pane.selected.clear();
-                        }
-                        if !pane.selected.insert(row.key.clone()) && modifiers.ctrl {
-                            pane.selected.remove(&row.key);
-                        }
-                        pane.anchor = Some(index);
                     }
-                }
-                if response.double_clicked() {
-                    activate(&row, pane, self.actions);
-                }
-                if let Location::Virtual(id) = row.target {
-                    if let Some(node) = self.root.find(id) {
-                        virtual_menu(&response, node, self.actions, || {
-                            if pane.selected.contains(&row.key) {
-                                pane.rows
-                                    .iter()
-                                    .filter(|r| pane.selected.contains(&r.key))
-                                    .flat_map(|r| match &r.target {
-                                        Location::Empty => vec![],
-                                        Location::Disk(path) => vec![path.clone()],
-                                        Location::Virtual(id) => self
-                                            .root
-                                            .find(*id)
-                                            .map(Node::real_paths)
-                                            .unwrap_or_default(),
-                                    })
-                                    .collect()
+                    if response.double_clicked() {
+                        activate(&row, pane, self.actions);
+                    }
+                    if let Location::Virtual(id) = row.target {
+                        if let Some(node) = self.root.find(id) {
+                            virtual_menu(&response, node, self.actions, || {
+                                if pane.selected.contains(&row.key) {
+                                    pane.rows
+                                        .iter()
+                                        .filter(|r| pane.selected.contains(&r.key))
+                                        .flat_map(|r| match &r.target {
+                                            Location::Empty => vec![],
+                                            Location::Disk(path) => vec![path.clone()],
+                                            Location::Virtual(id) => self
+                                                .root
+                                                .find(*id)
+                                                .map(Node::real_paths)
+                                                .unwrap_or_default(),
+                                        })
+                                        .collect()
+                                } else {
+                                    node.real_paths()
+                                }
+                            });
+                            response.dnd_set_drag_payload(VirtualDrag(node.id));
+                            if matches!(node.kind, Kind::File(_) | Kind::Folder(_)) {
+                                accept_drop(&response, id, self.actions);
+                            }
+                        }
+                    } else if let Location::Disk(path) = &row.target {
+                        if row.directory {
+                            accept_disk_drop(&response, path, self.actions);
+                        }
+                        if response.drag_started() {
+                            let paths = if pane.selected.contains(&row.key) {
+                                selected_paths(pane, self.root)
                             } else {
-                                node.real_paths()
+                                vec![path.clone()]
+                            };
+                            response.dnd_set_drag_payload(paths);
+                        }
+                        response.context_menu(|ui| {
+                            let paths = if pane.selected.contains(&row.key) {
+                                selected_paths(pane, self.root)
+                            } else {
+                                vec![path.clone()]
+                            };
+                            real_menu(ui, path, row.directory, paths, self.actions);
+                            if searching.is_some() && ui.button("打开所在目录").clicked() {
+                                if let Some(parent) = path.parent() {
+                                    self.actions
+                                        .push(Action::NewPane(Location::Disk(parent.into())));
+                                }
+                                ui.close();
                             }
                         });
-                        response.dnd_set_drag_payload(VirtualDrag(node.id));
-                        if matches!(node.kind, Kind::File(_) | Kind::Folder(_)) {
-                            accept_drop(&response, id, self.actions);
-                        }
                     }
-                } else if let Location::Disk(path) = &row.target {
-                    if row.directory {
-                        accept_disk_drop(&response, path, self.actions);
-                    }
-                    if response.drag_started() {
-                        let paths = if pane.selected.contains(&row.key) {
-                            selected_paths(pane, self.root)
-                        } else {
-                            vec![path.clone()]
-                        };
-                        response.dnd_set_drag_payload(paths);
-                    }
-                    response.context_menu(|ui| {
-                        let paths = if pane.selected.contains(&row.key) {
-                            selected_paths(pane, self.root)
-                        } else {
-                            vec![path.clone()]
-                        };
-                        real_menu(ui, path, row.directory, paths, self.actions);
-                        if searching.is_some() && ui.button("打开所在目录").clicked() {
-                            if let Some(parent) = path.parent() {
-                                self.actions
-                                    .push(Action::NewPane(Location::Disk(parent.into())));
-                            }
-                            ui.close();
-                        }
-                    });
                 }
-            }
-        });
+            });
         background.context_menu(|ui| {
             let directories = explorer_directories(&pane.location, self.root);
             let label = "在 Windows 文件管理器中打开";
@@ -4909,6 +4927,64 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn overflow_tabs_drag_outside_the_strip_without_shifting_the_pane() {
+        let ctx = egui::Context::default();
+        let ws = Workspace::default();
+        ws.theme.apply(&ctx);
+        let mut cache = DirectoryCache::new(ctx.clone());
+        let mut dock =
+            egui_dock::DockState::new((1..=12).map(|id| Pane::new(id, Location::Empty)).collect());
+        let mut active = 1;
+        let mut frame = |events| {
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(420., 300.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let mut viewer = Viewer {
+                            root: &ws.root,
+                            cache: &mut cache,
+                            searches: &HashMap::new(),
+                            revision: 1,
+                            actions: &mut Vec::new(),
+                            active: &mut active,
+                            modal: false,
+                        };
+                        DockArea::new(&mut dock)
+                            .style(theme::dock_style(ui))
+                            .show_inside(ui, &mut viewer);
+                        scroll::tabs(ui, &mut dock);
+                    });
+                },
+            );
+            let leaf = dock.iter_leaves().next().unwrap().1;
+            (leaf.viewport, leaf.scroll)
+        };
+        let (viewport, start) = frame(vec![]);
+        let pos = viewport.left_top() + egui::vec2(44., 3.);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(vec![egui::Event::PointerMoved(pos)]);
+        frame(vec![button(pos, true)]);
+        let dest = pos + egui::vec2(105., 40.);
+        frame(vec![egui::Event::PointerMoved(dest)]);
+        let (after, offset) = frame(vec![button(dest, false)]);
+        assert!(offset < start, "dragging the strip should scroll the tabs");
+        assert_eq!(after, viewport);
+        assert_eq!(frame(vec![egui::Event::PointerMoved(pos)]).1, offset);
     }
 
     #[test]

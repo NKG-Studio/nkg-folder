@@ -1,5 +1,6 @@
 use super::{Entry, Request, Session, Stats, Update};
 use crate::model::display_path;
+use crate::scroll::Floating;
 use eframe::egui::{self, Align2, FontId, Rect, pos2, vec2};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -520,7 +521,8 @@ impl DiskUsage {
                 egui::ScrollArea::vertical()
                     .max_height(height)
                     .min_scrolled_height(height.min(190.0))
-                    .show(ui, |ui| {
+                    .overlay(ui)
+                    .show(|ui| {
                         if self.discovery.is_some() {
                             ui.spinner();
                         } else if self.drives.is_empty() {
@@ -592,7 +594,8 @@ impl DiskUsage {
                 );
                 egui::ScrollArea::vertical()
                     .max_height(150.)
-                    .show(ui, |ui| {
+                    .overlay(ui)
+                    .show(|ui| {
                         ui.label(display_path(&confirmation.path));
                     });
                 ui.label("删除目录时会同时删除其中的全部内容，包括图中未显示的项目。");
@@ -739,7 +742,7 @@ impl DiskUsage {
         if std::mem::take(&mut self.reset_scroll) {
             scroll = scroll.vertical_scroll_offset(0.0);
         }
-        scroll.show_rows(ui, 24.0, total, |ui, rows| {
+        scroll.overlay(ui).show_rows(24.0, total, |ui, rows| {
             for index in rows {
                 let (parent, row, depth) = self.tree.row(index);
                 let branch = &self.tree.branches[&parent];

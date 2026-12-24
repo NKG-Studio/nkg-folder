@@ -1,5 +1,6 @@
 pub(crate) mod files;
 use crate::{
+    scroll::Floating,
     sync::{App, Confirm, Job, Page},
     theme,
 };
@@ -102,7 +103,8 @@ impl App {
                     Page::Settings => {
                         ScrollArea::vertical()
                             .id_salt("sync-settings")
-                            .show(ui, |ui| self.settings(ui));
+                            .overlay(ui)
+                            .show(|ui| self.settings(ui));
                     }
                     Page::Overview => self.overview(ui),
                     Page::Files => {
@@ -541,7 +543,8 @@ impl App {
         ScrollArea::vertical()
             .id_salt(("sync-activity", self.show_preview))
             .auto_shrink([false, false])
-            .show_rows(ui, CONTROL, len, |ui, rows| {
+            .overlay(ui)
+            .show_rows(CONTROL, len, |ui, rows| {
                 for index in rows {
                     ui.horizontal(|ui| {
                         ui.set_height(CONTROL);
@@ -614,7 +617,8 @@ impl App {
         ScrollArea::vertical()
             .id_salt("sync-versions")
             .auto_shrink([false, false])
-            .show_rows(ui, CONTROL, entries.len(), |ui, rows| {
+            .overlay(ui)
+            .show_rows(CONTROL, entries.len(), |ui, rows| {
                 for i in rows {
                     let version = &entries[i];
                     ui.horizontal(|ui| {

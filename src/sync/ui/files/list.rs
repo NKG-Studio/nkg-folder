@@ -166,102 +166,105 @@ impl Browser {
                     .max(0.),
             );
         }
-        scroll.show_rows(ui, ROW_HEIGHT, self.tree.rows.len(), |ui, range| {
-            for n in range {
-                let (i, depth) = self.tree.rows[n];
-                let file = &items[i];
-                let path = file.path();
-                let badge = self.tree.badges[i];
-                let name = if searching {
-                    relative(path, &self.dir).unwrap()
-                } else {
-                    file.filename()
-                };
-                let depth = depth.min(((ui.available_width() - tail - 90.).max(0.) / 16.) as usize);
-                let row = TreeRow {
-                    name,
-                    directory: file.folder(),
-                    depth,
-                    virtual_file: false,
-                };
-                let response = tree_row(
-                    ui,
-                    row,
-                    self.selected == Some(i),
-                    self.tree.expanded.contains(path) && !searching,
-                    tail,
-                );
-                let right = response.rect.right_center();
-                let label = |offset, text: &str, color| {
-                    ui.painter().text(
-                        right - vec2(offset, 0.),
-                        Align2::RIGHT_CENTER,
-                        text,
-                        FontId::proportional(12.),
-                        color,
-                    );
-                };
-                let color = badge.color(ui);
-                label(10., badge.label(), color);
-                ui.painter().circle_filled(right - vec2(67., 0.), 3., color);
-                if show_size && !file.folder() {
-                    label(87., &bytes(file.size()), ink);
-                }
-                if show_time
-                    && file.time() > 0
-                    && let Some(t) = DateTime::from_timestamp(file.time(), 0)
-                {
-                    label(
-                        tail - 121.,
-                        &t.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string(),
-                        ink,
-                    );
-                }
-                if drop_target.is_some() && file.folder() && response.contains_pointer() {
-                    *drop_target = Some((response.rect, Some(i)));
-                }
-                if response.clicked() {
-                    let on_arrow = response
-                        .interact_pointer_pos()
-                        .is_some_and(|p| p.x < response.rect.left() + depth as f32 * 16. + 21.);
-                    let action = if file.folder() && on_arrow && !searching {
-                        Command::Expand
-                    } else if !file.folder() && self.source == Source::Local {
-                        if response.double_clicked() && self.selected == Some(i) {
-                            if file.is_database() {
-                                Command::KeePass
-                            } else {
-                                Command::Launch
-                            }
-                        } else {
-                            Command::PreviewOnClick
-                        }
-                    } else if !file.folder() || response.double_clicked() || on_arrow {
-                        Command::Open
+        scroll
+            .overlay(ui)
+            .show_rows(ROW_HEIGHT, self.tree.rows.len(), |ui, range| {
+                for n in range {
+                    let (i, depth) = self.tree.rows[n];
+                    let file = &items[i];
+                    let path = file.path();
+                    let badge = self.tree.badges[i];
+                    let name = if searching {
+                        relative(path, &self.dir).unwrap()
                     } else {
-                        Command::Select
+                        file.filename()
                     };
-                    command = Some((i, action));
-                }
-                response.context_menu(|ui| {
-                    if let Some(action) = file.menu(ui, self.offline.is_none(), ready) {
+                    let depth =
+                        depth.min(((ui.available_width() - tail - 90.).max(0.) / 16.) as usize);
+                    let row = TreeRow {
+                        name,
+                        directory: file.folder(),
+                        depth,
+                        virtual_file: false,
+                    };
+                    let response = tree_row(
+                        ui,
+                        row,
+                        self.selected == Some(i),
+                        self.tree.expanded.contains(path) && !searching,
+                        tail,
+                    );
+                    let right = response.rect.right_center();
+                    let label = |offset, text: &str, color| {
+                        ui.painter().text(
+                            right - vec2(offset, 0.),
+                            Align2::RIGHT_CENTER,
+                            text,
+                            FontId::proportional(12.),
+                            color,
+                        );
+                    };
+                    let color = badge.color(ui);
+                    label(10., badge.label(), color);
+                    ui.painter().circle_filled(right - vec2(67., 0.), 3., color);
+                    if show_size && !file.folder() {
+                        label(87., &bytes(file.size()), ink);
+                    }
+                    if show_time
+                        && file.time() > 0
+                        && let Some(t) = DateTime::from_timestamp(file.time(), 0)
+                    {
+                        label(
+                            tail - 121.,
+                            &t.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string(),
+                            ink,
+                        );
+                    }
+                    if drop_target.is_some() && file.folder() && response.contains_pointer() {
+                        *drop_target = Some((response.rect, Some(i)));
+                    }
+                    if response.clicked() {
+                        let on_arrow = response
+                            .interact_pointer_pos()
+                            .is_some_and(|p| p.x < response.rect.left() + depth as f32 * 16. + 21.);
+                        let action = if file.folder() && on_arrow && !searching {
+                            Command::Expand
+                        } else if !file.folder() && self.source == Source::Local {
+                            if response.double_clicked() && self.selected == Some(i) {
+                                if file.is_database() {
+                                    Command::KeePass
+                                } else {
+                                    Command::Launch
+                                }
+                            } else {
+                                Command::PreviewOnClick
+                            }
+                        } else if !file.folder() || response.double_clicked() || on_arrow {
+                            Command::Open
+                        } else {
+                            Command::Select
+                        };
                         command = Some((i, action));
                     }
-                });
-                response.on_hover_ui(|ui| {
-                    ui.label(path);
-                    ui.colored_label(color, badge.label());
-                    if file.folder() {
-                        ui.weak("单击箭头展开，双击打开目录");
-                    } else if self.source != Source::Trash {
-                        ui.weak(bytes(file.size()));
-                        if self.source == Source::Local {
-                            ui.weak("单击预览，双击打开 · Ctrl+C 复制文件");
+                    response.context_menu(|ui| {
+                        if let Some(action) = file.menu(ui, self.offline.is_none(), ready) {
+                            command = Some((i, action));
                         }
-                    }
-                });
-            }
-        });
+                    });
+                    response.on_hover_ui(|ui| {
+                        ui.label(path);
+                        ui.colored_label(color, badge.label());
+                        if file.folder() {
+                            ui.weak("单击箭头展开，双击打开目录");
+                        } else if self.source != Source::Trash {
+                            ui.weak(bytes(file.size()));
+                            if self.source == Source::Local {
+                                ui.weak("单击预览，双击打开 · Ctrl+C 复制文件");
+                            }
+                        }
+                    });
+                }
+            });
         command
     }
 }

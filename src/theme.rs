@@ -118,8 +118,6 @@ impl Theme {
         };
         v.window_fill = rgb(surface);
         v.text_edit_bg_color = Some(rgb(input));
-        // egui_dock draws its own horizontal bar with extreme_bg_color and
-        // WidgetVisuals::bg_fill; buttons use weak_bg_fill independently.
         v.extreme_bg_color = Color32::TRANSPARENT;
         v.faint_bg_color = rgb(text).gamma_multiply(0.04);
         v.hyperlink_color = rgb(accent);
@@ -170,17 +168,17 @@ impl Theme {
         scroll.floating = true;
         scroll.foreground_color = true;
         scroll.bar_width = 7.0;
-        scroll.floating_width = 5.0;
-        scroll.floating_allocated_width = 5.0;
+        scroll.floating_width = 4.0;
+        scroll.floating_allocated_width = 0.0;
         scroll.handle_min_length = 20.0;
         scroll.dormant_background_opacity = 0.0;
         scroll.active_background_opacity = 0.0;
         scroll.interact_background_opacity = 0.0;
-        scroll.dormant_handle_opacity = 0.35;
+        scroll.dormant_handle_opacity = 0.0;
         scroll.active_handle_opacity = 0.48;
         scroll.interact_handle_opacity = 0.76;
-        v.widgets.inactive.bg_fill = rgb(text).gamma_multiply(scroll.dormant_handle_opacity);
-        v.widgets.hovered.bg_fill = rgb(text).gamma_multiply(scroll.interact_handle_opacity);
+        v.widgets.inactive.bg_fill = rgb(text).gamma_multiply(0.35);
+        v.widgets.hovered.bg_fill = rgb(text).gamma_multiply(0.76);
         v.widgets.active.bg_fill = v.widgets.hovered.bg_fill;
         v.widgets.active.weak_bg_fill = rgb(selected);
         v.widgets.active.bg_stroke.color = rgb(accent);
@@ -272,6 +270,7 @@ pub(crate) fn dock_style(ui: &egui::Ui) -> egui_dock::Style {
     let v = ui.visuals();
     let mut style = egui_dock::Style::from_egui(ui.style());
     style.tab_bar.height = 32.0;
+    style.tab_bar.show_scroll_bar_on_overflow = false;
     style.tab_bar.corner_radius = RADIUS;
     style.tab_bar.bg_fill = Color32::TRANSPARENT;
     style.tab.tab_body.bg_fill = Color32::TRANSPARENT;
