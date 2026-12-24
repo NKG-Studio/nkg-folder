@@ -411,7 +411,7 @@ impl DiskUsage {
         self.poll(ctx);
         let mut locate = None;
         let confirming = self.confirmation.is_some();
-        let response = egui::Modal::new(egui::Id::new("disk-usage")).show(ctx, |ui| {
+        let response = egui::Modal::new(egui::Id::unique("disk-usage")).show(ctx, |ui| {
             let inner = ctx.content_rect().size() * 0.9
                 - egui::Frame::popup(ui.style()).total_margin().sum();
             ui.set_width(inner.x);
@@ -585,7 +585,7 @@ impl DiskUsage {
         });
         if let Some(confirmation) = self.confirmation.take() {
             let mut cancel = false;
-            let dialog = egui::Modal::new(egui::Id::new("disk-delete")).show(ctx, |ui| {
+            let dialog = egui::Modal::new(egui::Id::unique("disk-delete")).show(ctx, |ui| {
                 ui.set_width((ctx.content_rect().width() * 0.65).min(620.));
                 ui.heading("永久删除选中项？");
                 ui.colored_label(
@@ -818,9 +818,8 @@ impl DiskUsage {
                     );
                 }
                 let path = || branch.path.join(&entry.path);
-                response.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label)
-                });
+                response
+                    .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
                 if response.clicked() && directory {
                     toggle = Some((parent, row));
                 }
@@ -882,7 +881,7 @@ mod tests {
         crate::theme::Theme::Vscode.apply(&ctx);
         let mut view = DiskUsage::default();
         view.open(&ctx);
-        let _ = ctx.run_ui(Default::default(), |_| {
+        let _ = crate::test_frame(&ctx, Default::default(), |_| {
             view.show(&ctx, Some(temp.path()), false);
         });
         assert!(view.root.is_none() && view.session.is_none());
@@ -906,7 +905,8 @@ mod tests {
         let frame = |view: &mut DiskUsage, events| {
             time.set(time.get() + 0.02);
             let mut result = None;
-            let output = ctx.run_ui(
+            let output = crate::test_frame(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(850., 540.))),
                     time: Some(time.get()),
@@ -1142,7 +1142,8 @@ mod tests {
         assert_eq!(view.tree.row(99_999), (0, 99_999, 0));
         let ctx = egui::Context::default();
         let frame = |view: &mut DiskUsage| {
-            ctx.run_ui(
+            crate::test_frame(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(900., 600.))),
                     ..Default::default()

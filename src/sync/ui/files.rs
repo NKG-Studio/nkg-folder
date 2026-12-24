@@ -426,7 +426,7 @@ impl Browser {
             ui.painter()
                 .rect_stroke(rect, 4., Stroke::new(2., color), StrokeKind::Inside);
             if let Some(p) = ui.ctx().pointer_latest_pos() {
-                Area::new(Id::new("sync-drop"))
+                Area::new(Id::unique("sync-drop"))
                     .order(Order::Tooltip)
                     .interactable(false)
                     .fixed_pos(p + vec2(12., 12.))
@@ -439,9 +439,8 @@ impl Browser {
         let files = ui.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
         let sources = files
             .into_iter()
-            .map(|f| f.path)
-            .collect::<Option<Vec<_>>>()
-            .ok_or("只能复制磁盘上的文件和文件夹。")?;
+            .map(|file| file.path().to_owned())
+            .collect();
         Ok(Some(Job::Copy {
             sources,
             dir: dir.into(),
@@ -451,7 +450,7 @@ impl Browser {
     fn edit_dialog(&mut self, ctx: &Context, ready: bool, auto: bool) -> Option<FileOp> {
         let draft = self.dialog.as_mut()?;
         let mut confirmed = false;
-        let popup = Modal::new(Id::new("file-edit")).show(ctx, |ui| {
+        let popup = Modal::new(Id::unique("file-edit")).show(ctx, |ui| {
             ui.set_width(350.);
             let mut submit = false;
             let (label, valid) = match draft {
@@ -869,8 +868,8 @@ impl App {
                     }
                     ui.label(muted("加密密码库不在此处预览。请用 KeePass 打开本地副本。"));
                 } else {
-                    let id = Id::new(("preview", view.file.path()));
-                    ui.push_id(id, |ui| view.show(ui));
+                    let salt = IdSalt::new(("preview", view.file.path()));
+                    ui.push_id(salt, |ui| view.show(ui));
                 }
             });
             if close || (b.dialog.is_none() && ui.input(|i| i.key_pressed(Key::Escape))) {

@@ -2,7 +2,6 @@ use eframe::egui::{self, Color32, Stroke};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const RADIUS: egui::CornerRadius = egui::CornerRadius::same(5);
-pub(crate) const TINT: Color32 = Color32::from_rgba_unmultiplied_const(44, 48, 60, 178);
 const INK: Color32 = Color32::from_rgb(23, 24, 29);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,7 +115,11 @@ impl Theme {
         } else {
             rgb(panel)
         };
-        v.window_fill = rgb(surface);
+        v.window_fill = if self == Self::Resa {
+            nkg_ui::POPUP
+        } else {
+            rgb(surface)
+        };
         v.text_edit_bg_color = Some(rgb(input));
         v.extreme_bg_color = Color32::TRANSPARENT;
         v.faint_bg_color = rgb(text).gamma_multiply(0.04);
@@ -203,52 +206,35 @@ impl Theme {
         ctx.set_style_of(base, style);
     }
 
-    pub(crate) fn background(self, ui: &egui::Ui) {
-        let rect = ui.ctx().viewport_rect();
-        if self != Self::Resa {
-            ui.painter()
-                .rect_filled(rect, 0, ui.visuals().text_edit_bg_color());
-            return;
-        }
-        // Keep colour in the body of the panes, not just behind the title bar.
-        // Linear filtering between texel centres gives a continuous, low-light wash.
-        let key = egui::Id::new("resa-backdrop");
-        let texture = ui
-            .data(|d| d.get_temp::<egui::TextureHandle>(key))
-            .unwrap_or_else(|| {
-                let rgb = Color32::from_rgb;
-                let image = egui::ColorImage::new(
-                    [3, 3],
-                    vec![
-                        rgb(19, 51, 56),
-                        rgb(26, 40, 65),
-                        rgb(40, 33, 55),
-                        rgb(17, 43, 52),
-                        rgb(23, 28, 44),
-                        rgb(55, 34, 63),
-                        rgb(43, 29, 42),
-                        rgb(22, 24, 36),
-                        rgb(18, 30, 42),
-                    ],
-                );
-                let texture =
-                    ui.ctx()
-                        .load_texture("resa-backdrop", image, egui::TextureOptions::LINEAR);
-                ui.data_mut(|d| d.insert_temp(key, texture.clone()));
-                texture
-            });
-        let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)).shrink(1. / 6.);
-        ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
+    pub(crate) fn header(self, ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
+        let frame = if self == Self::Resa {
+            nkg_ui::backdrop(ui);
+            nkg_ui::liquid()
+        } else {
+            ui.painter().rect_filled(
+                ui.ctx().viewport_rect(),
+                0,
+                ui.visuals().text_edit_bg_color(),
+            );
+            glass(ui)
+        };
+        egui::Panel::top("top")
+            .exact_size(nkg_ui::TOP_BAR)
+            .show_separator_line(false)
+            .frame(
+                frame
+                    .inner_margin(egui::Margin::symmetric(7, 4))
+                    .outer_margin(5),
+            )
+            .show(ui, content);
     }
 }
 
 pub(crate) fn glass(ui: &egui::Ui) -> egui::Frame {
-    let frame = egui::Frame::window(ui.style()).fill(ui.visuals().panel_fill);
-    // A window shadow also darkens the entire interior of a transparent frame.
-    if frame.fill == Color32::TRANSPARENT {
-        frame.shadow(egui::epaint::Shadow::NONE)
+    if ui.visuals().panel_fill == Color32::TRANSPARENT {
+        nkg_ui::glass()
     } else {
-        frame
+        egui::Frame::window(ui.style()).fill(ui.visuals().panel_fill)
     }
 }
 

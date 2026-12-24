@@ -28,6 +28,7 @@ pub(crate) struct Marquee {
     before: HashSet<String>,
     anchor: Option<usize>,
     additive: bool,
+    next_scroll: Option<f32>,
 }
 
 #[derive(Clone, Default)]
@@ -387,9 +388,7 @@ fn icon_button(ui: &mut egui::Ui, label: &str, icon: Icon, color: Color32) -> eg
             .frame_when_inactive(false)
             .sense(Sense::click_and_drag()),
     );
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
-    });
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
     paint_icon(
         ui.painter(),
         egui::pos2(response.rect.left() + 12.0, response.rect.center().y),
@@ -430,9 +429,7 @@ pub(crate) fn tool_button(
         egui::Button::new("").frame_when_inactive(false)
     };
     let response = ui.add_sized(size, button);
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
-    });
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
     let color = if primary {
         theme::accent_ink(ui)
     } else if matches!(icon, Icon::Close) && response.hovered() {
@@ -542,7 +539,6 @@ struct EditDialog {
 pub struct FolderApp {
     sync: Option<crate::sync::App>,
     show_sync: bool,
-    frost: Option<crate::frost::Frost>,
     app_icon: egui::TextureHandle,
     workspace: Workspace,
     cache: DirectoryCache,
@@ -581,6 +577,10 @@ pub struct FolderApp {
 impl FolderApp {
     pub fn new(cc: &eframe::CreationContext<'_>, base: PathBuf, options: crate::Options) -> Self {
         configure(&cc.egui_ctx);
+        nkg_ui::enable_frost(
+            &cc.egui_ctx,
+            cc.wgpu_render_state.as_ref().expect("wgpu renderer"),
+        );
         #[cfg(windows)]
         let native_window = {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -640,7 +640,6 @@ impl FolderApp {
         Self {
             show_sync: (options.sync || options.background) && sync.is_some(),
             sync,
-            frost: cc.gl.as_deref().and_then(crate::frost::Frost::new),
             app_icon: cc.egui_ctx.load_texture(
                 "app-icon",
                 egui::ColorImage::from_rgba_unmultiplied(
@@ -1357,7 +1356,7 @@ impl FolderApp {
             let mut keep = true;
             let mut apply = false;
             egui::Window::new("名称")
-                .id(Id::new("edit-name"))
+                .id(Id::unique("edit-name"))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
@@ -1538,7 +1537,7 @@ impl FolderApp {
                 let mut open = true;
                 let mut remove = None;
                 egui::Window::new(format!("选择项目版本 · {name}"))
-                    .id(Id::new("mapping-chooser"))
+                    .id(Id::unique("mapping-chooser"))
                     .open(&mut open)
                     .default_width(670.0)
                     .collapsible(false)
@@ -1681,7 +1680,7 @@ impl eframe::App for FolderApp {
                 pos: ctx.pointer_latest_pos().unwrap_or_default(),
                 button: egui::PointerButton::Primary,
                 pressed: false,
-                modifiers: input.modifiers,
+                modifiers: ctx.input(|i| i.modifiers),
             });
             input.events.push(egui::Event::PointerGone);
         }
@@ -1697,94 +1696,88 @@ impl eframe::App for FolderApp {
                 });
             }
             let (_, shift, ctrl) = crate::drag_drop::buttons();
-            input.modifiers.shift = shift;
-            input.modifiers.ctrl = ctrl;
-            input.modifiers.command = ctrl;
+            input
+                .events
+                .push(egui::Event::ModifiersChanged(egui::Modifiers {
+                    shift,
+                    ctrl,
+                    command: ctrl,
+                    ..Default::default()
+                }));
             ctx.request_repaint_after(Duration::from_millis(16));
         }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        ctx.data_mut(|d| d.remove::<String>(Id::new("disk-drop-hint")));
-        if ctx.data(|d| d.get_temp::<crate::theme::Theme>(Id::new("applied-theme")))
+        ctx.data_mut(|d| d.remove::<String>(Id::unique("disk-drop-hint")));
+        if ctx.data(|d| d.get_temp::<crate::theme::Theme>(Id::unique("applied-theme")))
             != Some(self.workspace.theme)
         {
             self.workspace.theme.apply(&ctx);
-            ctx.data_mut(|d| d.insert_temp(Id::new("applied-theme"), self.workspace.theme));
+            ctx.data_mut(|d| d.insert_temp(Id::unique("applied-theme"), self.workspace.theme));
         }
-        self.workspace.theme.background(ui);
-        egui::Panel::top("top")
-            .exact_size(48.0)
-            .show_separator_line(false)
-            .frame(
-                theme::glass(ui)
-                    .inner_margin(egui::Margin::symmetric(7, 4))
-                    .outer_margin(5),
-            )
-            .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    let logo = ui.add(
-                        egui::Image::new((self.app_icon.id(), Vec2::splat(23.0)))
-                            .sense(Sense::click_and_drag()),
-                    );
-                    drag_title_bar(&logo);
-                    ui.add_space(4.0);
-                    let workspace = format!("{} 工作区", egui_phosphor::regular::SQUARES_FOUR);
-                    ui.selectable_value(&mut self.show_sync, false, workspace);
-                    let available = self.sync.is_some()
-                        && self.edit.is_none()
-                        && self.delete.is_none()
-                        && self.chooser.is_none()
-                        && !self.disk_usage.open
-                        && !self.global_search.open
-                        && !self.help;
-                    let label = format!("{} 云同步", egui_phosphor::regular::CLOUD);
-                    ui.add_enabled_ui(available, |ui| {
-                        ui.selectable_value(&mut self.show_sync, true, label);
-                    })
-                    .response
-                    .on_disabled_hover_text("关闭弹窗或在持有工作区的主窗口中使用云同步");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 3.0;
-                        let hover = ui.visuals().widgets.hovered.weak_bg_fill;
-                        ui.visuals_mut().widgets.hovered.weak_bg_fill =
-                            Color32::from_rgb(196, 43, 28);
-                        let close = if self.sync.as_ref().is_some_and(crate::sync::App::can_hide) {
-                            "关闭到托盘"
+        self.workspace.theme.header(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                let logo = ui.add(
+                    egui::Image::new((self.app_icon.id(), Vec2::splat(23.0)))
+                        .sense(Sense::click_and_drag()),
+                );
+                drag_title_bar(&logo);
+                ui.add_space(4.0);
+                let workspace = format!("{} 工作区", egui_phosphor::regular::SQUARES_FOUR);
+                ui.selectable_value(&mut self.show_sync, false, workspace);
+                let available = self.sync.is_some()
+                    && self.edit.is_none()
+                    && self.delete.is_none()
+                    && self.chooser.is_none()
+                    && !self.disk_usage.open
+                    && !self.global_search.open
+                    && !self.help;
+                let label = format!("{} 云同步", egui_phosphor::regular::CLOUD);
+                ui.add_enabled_ui(available, |ui| {
+                    ui.selectable_value(&mut self.show_sync, true, label);
+                })
+                .response
+                .on_disabled_hover_text("关闭弹窗或在持有工作区的主窗口中使用云同步");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    let hover = ui.visuals().widgets.hovered.weak_bg_fill;
+                    ui.visuals_mut().widgets.hovered.weak_bg_fill = Color32::from_rgb(196, 43, 28);
+                    let close = if self.sync.as_ref().is_some_and(crate::sync::App::can_hide) {
+                        "关闭到托盘"
+                    } else {
+                        "关闭"
+                    };
+                    if tool_button(ui, Icon::Close, close, [34.0, 28.0]).clicked() {
+                        self.request_close(&ctx, false);
+                    }
+                    ui.visuals_mut().widgets.hovered.weak_bg_fill = hover;
+                    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                    if tool_button(
+                        ui,
+                        if maximized {
+                            Icon::Restore
                         } else {
-                            "关闭"
-                        };
-                        if tool_button(ui, Icon::Close, close, [34.0, 28.0]).clicked() {
-                            self.request_close(&ctx, false);
-                        }
-                        ui.visuals_mut().widgets.hovered.weak_bg_fill = hover;
-                        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                        if tool_button(
-                            ui,
-                            if maximized {
-                                Icon::Restore
-                            } else {
-                                Icon::Maximize
-                            },
-                            if maximized { "还原" } else { "最大化" },
-                            [34.0, 28.0],
-                        )
-                        .clicked()
-                        {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
-                        }
-                        if tool_button(ui, Icon::Minimize, "最小化", [34.0, 28.0]).clicked() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                        }
-                        ui.add_space(6.0);
-                        self.settings_menu(ui);
-                        let drag =
-                            ui.allocate_response(ui.available_size(), Sense::click_and_drag());
-                        drag_title_bar(&drag);
-                    });
+                            Icon::Maximize
+                        },
+                        if maximized { "还原" } else { "最大化" },
+                        [34.0, 28.0],
+                    )
+                    .clicked()
+                    {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                    }
+                    if tool_button(ui, Icon::Minimize, "最小化", [34.0, 28.0]).clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    }
+                    ui.add_space(6.0);
+                    self.settings_menu(ui);
+                    let drag = ui.allocate_response(ui.available_size(), Sense::click_and_drag());
+                    drag_title_bar(&drag);
                 });
             });
+        });
         if let Some(error) = &self.save_error {
             egui::Panel::top("save-error").show(ui, |ui| {
                 ui.colored_label(ui.visuals().error_fg_color, error);
@@ -1832,17 +1825,9 @@ impl eframe::App for FolderApp {
         }
         ctx.request_repaint_after(Duration::from_secs(2));
         resize_window_edges(ui);
-        if self.workspace.theme == theme::Theme::Resa
-            && let Some(frost) = &self.frost
-        {
-            frost.composite(&ctx);
-        }
     }
 
-    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
-        if let (Some(frost), Some(gl)) = (self.frost.take(), gl) {
-            frost.destroy(gl);
-        }
+    fn on_exit(&mut self) {
         self.persist();
     }
 }
@@ -1909,7 +1894,7 @@ impl FolderApp {
                 self.workspace_tools(ui);
                 ui.strong("虚拟工作区");
                 let sidebar_height = (ui.available_height() - 12.0).max(1.0);
-                let split_id = Id::new("sidebar-split-ratio");
+                let split_id = Id::unique("sidebar-split-ratio");
                 let ratio = ui
                     .ctx()
                     .data(|d| d.get_temp::<f32>(split_id))
@@ -1964,7 +1949,8 @@ impl FolderApp {
                             }
                         });
                     let mut blank = tree.inner_rect;
-                    blank.min.y = (blank.top() + tree.content_size.y - tree.state.offset.y)
+                    blank.min.y = (blank.top() + tree.content_size.y
+                        - tree.state.unclamped_offset().y)
                         .clamp(blank.top(), blank.bottom());
                     workspace_root_drop(ui, blank, &mut self.actions);
                     let target = drop_target(ui, 0, &mut self.actions);
@@ -2107,7 +2093,7 @@ impl FolderApp {
         }
         self.act(&ctx);
         let drag_label = ctx
-            .data(|d| d.get_temp::<String>(Id::new("disk-drop-hint")))
+            .data(|d| d.get_temp::<String>(Id::unique("disk-drop-hint")))
             .or_else(|| {
                 egui::DragAndDrop::payload::<Vec<PathBuf>>(&ctx).map(|paths| {
                     format!(
@@ -2122,7 +2108,7 @@ impl FolderApp {
         if let Some(label) = drag_label
             && let Some(pointer) = ctx.pointer_latest_pos()
         {
-            egui::Area::new(Id::new("drag-hint"))
+            egui::Area::new(Id::unique("drag-hint"))
                 .order(egui::Order::Tooltip)
                 .interactable(false)
                 .fixed_pos(pointer + Vec2::new(16.0, 18.0))
@@ -2203,7 +2189,7 @@ fn resize_window_edges(ui: &mut egui::Ui) {
         let response = ui
             .interact(
                 egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom)),
-                Id::new(("window-resize", x, y)),
+                Id::unique(("window-resize", x, y)),
                 Sense::drag(),
             )
             .on_hover_cursor(cursor);
@@ -2293,7 +2279,7 @@ fn accept_drop(response: &egui::Response, id: u64, actions: &mut Vec<Action>) {
             i.raw
                 .dropped_files
                 .iter()
-                .filter_map(|f| f.path.clone())
+                .map(|f| f.path().to_owned())
                 .collect()
         });
         if !paths.is_empty() {
@@ -2344,7 +2330,7 @@ fn accept_disk_drop(response: &egui::Response, destination: &Path, actions: &mut
             display_path(destination)
         );
         response.ctx.data_mut(|d| {
-            let id = Id::new("disk-drop-hint");
+            let id = Id::unique("disk-drop-hint");
             if d.get_temp::<String>(id).is_none() {
                 d.insert_temp(id, hint);
             }
@@ -2367,7 +2353,7 @@ fn accept_disk_drop(response: &egui::Response, destination: &Path, actions: &mut
         i.raw
             .dropped_files
             .iter()
-            .filter_map(|f| f.path.clone())
+            .map(|f| f.path().to_owned())
             .collect()
     });
     if !paths.is_empty() {
@@ -2478,7 +2464,11 @@ fn filter_workspace(node: &Node, query: &str, expanded: &mut HashSet<u64>) -> Op
 }
 
 fn workspace_root_drop(ui: &egui::Ui, rect: egui::Rect, actions: &mut Vec<Action>) {
-    let response = ui.interact(rect, ui.id().with("workspace-root-drop"), Sense::hover());
+    let response = ui.interact(
+        rect,
+        ui.scope_id().with("workspace-root-drop"),
+        Sense::hover(),
+    );
     accept_drop(&response, 0, actions);
 }
 
@@ -2519,7 +2509,7 @@ fn library_node(
             Sense::click_and_drag(),
         );
         response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &node.name)
+            egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &node.name)
         });
         let painter = ui.painter_at(rect);
         if response.hovered() {
@@ -2534,10 +2524,10 @@ fn library_node(
         );
         if folder {
             paint_chevron(&painter, egui::pos2(x + 5.0, y), open);
-            let arrow = ui.interact(arrow_rect, ui.id().with("expand"), Sense::click());
+            let arrow = ui.interact(arrow_rect, ui.scope_id().with("expand"), Sense::click());
             arrow.widget_info(|| {
                 egui::WidgetInfo::labeled(
-                    egui::WidgetType::Button,
+                    egui::Role::Button,
                     ui.is_enabled(),
                     format!("{} {}", if open { "收起" } else { "展开" }, node.name),
                 )
@@ -2692,7 +2682,7 @@ impl TabViewer for Viewer<'_> {
         .into()
     }
     fn id(&mut self, pane: &mut Pane) -> Id {
-        Id::new(("pane", pane.id))
+        Id::unique(("pane", pane.id))
     }
     fn scroll_bars(&self, _: &Pane) -> [bool; 2] {
         [false, false]
@@ -2700,7 +2690,7 @@ impl TabViewer for Viewer<'_> {
     fn on_tab_button(&mut self, pane: &mut Pane, response: &egui::Response) {
         response.ctx.data_mut(|data| {
             data.insert_temp(
-                Id::new(("tab-bounds", pane.id)),
+                Id::unique(("tab-bounds", pane.id)),
                 TabBounds {
                     rect: response.rect,
                     clipped: response.interact_rect,
@@ -2720,7 +2710,7 @@ impl TabViewer for Viewer<'_> {
             ..
         }) = ui
             .ctx()
-            .data(|data| data.get_temp::<TabBounds>(Id::new(("tab-bounds", pane.id))))
+            .data(|data| data.get_temp::<TabBounds>(Id::unique(("tab-bounds", pane.id))))
             && rect.is_positive()
         {
             let underline = egui::Rect::from_min_max(
@@ -2967,7 +2957,7 @@ impl TabViewer for Viewer<'_> {
                 ui.cursor().min,
                 Vec2::new(ui.available_width(), available_height),
             ),
-            ui.id().with(("marquee", pane.id)),
+            ui.scope_id().with(("marquee", pane.id)),
             if self.modal {
                 Sense::hover()
             } else {
@@ -2987,7 +2977,14 @@ impl TabViewer for Viewer<'_> {
             scroll = scroll
                 .vertical_scroll_offset((index as f32 * stride - available_height * 0.5).max(0.0));
         }
-        let mut list = scroll
+        if let Some(y) = pane
+            .marquee
+            .as_mut()
+            .and_then(|drag| drag.next_scroll.take())
+        {
+            scroll = scroll.vertical_scroll_offset(y);
+        }
+        let list = scroll
             .overlay(ui)
             .show_rows(ROW_HEIGHT, pane.rows.len(), |ui, range| {
                 for index in range {
@@ -3115,7 +3112,7 @@ impl TabViewer for Viewer<'_> {
                 });
             }
         });
-        marquee_selection(ui, pane, &background, &mut list, stride, self.modal);
+        marquee_selection(ui, pane, &background, &list, stride, self.modal);
         if pane.rows.is_empty() {
             ui.painter().text(
                 list.inner_rect.center(),
@@ -3133,14 +3130,14 @@ impl TabViewer for Viewer<'_> {
             // A blank area is also a drop target; child rows get first chance.
             let background = ui.interact(
                 list.inner_rect,
-                Id::new(("virtual-drop", pane.id)),
+                Id::unique(("virtual-drop", pane.id)),
                 Sense::hover(),
             );
             accept_drop(&background, id, self.actions);
         } else if let Location::Disk(path) = &pane.location {
             let background = ui.interact(
                 list.inner_rect,
-                Id::new(("disk-drop", pane.id)),
+                Id::unique(("disk-drop", pane.id)),
                 Sense::hover(),
             );
             accept_disk_drop(&background, path, self.actions);
@@ -3326,7 +3323,7 @@ fn marquee_selection(
     ui: &egui::Ui,
     pane: &mut Pane,
     background: &egui::Response,
-    list: &mut egui::scroll_area::ScrollAreaOutput<()>,
+    list: &egui::scroll_area::ScrollAreaOutput<()>,
     stride: f32,
     modal: bool,
 ) {
@@ -3338,18 +3335,20 @@ fn marquee_selection(
         pane.selected.clear();
         pane.anchor = None;
     }
+    let offset = list.state.unclamped_offset().y;
     if background.drag_started_by(egui::PointerButton::Primary)
         && let Some(origin) = ui.input(|i| i.pointer.press_origin())
         && list.inner_rect.contains(origin)
     {
         pane.marquee = Some(Marquee {
-            origin: origin - list.inner_rect.min.to_vec2() + egui::vec2(0.0, list.state.offset.y),
+            origin: origin - list.inner_rect.min.to_vec2() + egui::vec2(0.0, offset),
+            next_scroll: None,
             before: pane.selected.clone(),
             anchor: pane.anchor,
             additive: ui.input(|i| i.modifiers.ctrl || i.modifiers.shift),
         });
     }
-    let Some(marquee) = &pane.marquee else {
+    let Some(marquee) = &mut pane.marquee else {
         return;
     };
     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -3360,7 +3359,7 @@ fn marquee_selection(
     }
     if let Some(pointer) = ui.input(|i| i.pointer.interact_pos()) {
         let end = list.inner_rect.clamp(pointer) - list.inner_rect.min.to_vec2()
-            + egui::vec2(0.0, list.state.offset.y);
+            + egui::vec2(0.0, offset);
         let rect = egui::Rect::from_two_pos(marquee.origin, end);
         let start = (rect.top().max(0.0) / stride).floor() as usize;
         let finish = ((rect.bottom().max(0.0) / stride).floor() as usize + 1).min(pane.rows.len());
@@ -3379,8 +3378,7 @@ fn marquee_selection(
             ui.ctx().request_repaint();
         }
         pane.anchor = (start < pane.rows.len()).then_some(start);
-        let screen =
-            rect.translate(list.inner_rect.min.to_vec2() - egui::vec2(0.0, list.state.offset.y));
+        let screen = rect.translate(list.inner_rect.min.to_vec2() - egui::vec2(0.0, offset));
         let painter = ui.painter().with_clip_rect(list.inner_rect);
         painter.rect_filled(
             screen,
@@ -3402,12 +3400,12 @@ fn marquee_selection(
                 0.0
             };
             if step != 0.0 {
-                list.state.offset.y = (list.state.offset.y + step).clamp(
-                    0.0,
-                    (list.content_size.y - list.inner_rect.height()).max(0.0),
-                );
-                list.state.store(ui.ctx(), list.id);
-                ui.ctx().request_repaint_after(Duration::from_millis(16));
+                let limit = (list.content_size.y - list.inner_rect.height()).max(0.0);
+                let next = (offset + step).clamp(0., limit);
+                if next != offset {
+                    marquee.next_scroll = Some(next);
+                    ui.ctx().request_repaint_after(Duration::from_millis(16));
+                }
             }
         }
     }
@@ -3522,12 +3520,7 @@ pub(crate) fn tree_row(
     }
     let response = ui.interact(hit, allocation.id.with("item"), Sense::click_and_drag());
     response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::WidgetType::SelectableLabel,
-            ui.is_enabled(),
-            selected,
-            row.name,
-        )
+        egui::WidgetInfo::selected(egui::Role::TreeItem, ui.is_enabled(), selected, row.name)
     });
     let painter = ui.painter_at(rect);
     if selected || response.hovered() {
@@ -3847,7 +3840,8 @@ mod tests {
         let mut actions = vec![];
         let pos = egui::pos2(50.0, 70.0);
         for released in [false, true] {
-            let _ = ctx.run_ui(
+            let _ = crate::test_frame(
+                &ctx,
                 egui::RawInput {
                     events: vec![
                         egui::Event::PointerMoved(pos),
@@ -3902,7 +3896,8 @@ mod tests {
                         modifiers: Default::default(),
                     });
                 }
-                let _ = ctx.run_ui(
+                let _ = crate::test_frame(
+                    &ctx,
                     egui::RawInput {
                         time: Some(start + frame as f64 * 0.02),
                         events,
@@ -3961,7 +3956,8 @@ mod tests {
         let mut search = WorkspaceSearch::default();
         let mut frame = |events| {
             let filtered = search.filter(&root, "config", &normal).unwrap();
-            let output = ctx.run_ui(
+            let output = crate::test_frame(
+                &ctx,
                 egui::RawInput {
                     events,
                     ..Default::default()
@@ -4053,7 +4049,7 @@ mod tests {
             }]),
         );
         for open in [false, true] {
-            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let output = crate::test_frame(&ctx, egui::RawInput::default(), |ui| {
                 let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
                     ui.ctx(),
                     ui.make_persistent_id(("location-tree", &path)),
@@ -4208,14 +4204,15 @@ mod tests {
                 ctrl: additive,
                 ..Default::default()
             };
-            let mut frame = |events| {
-                let output = ctx.run_ui(
+            let mut frame = |mut events: Vec<egui::Event>| {
+                events.insert(0, egui::Event::ModifiersChanged(modifiers));
+                let output = crate::test_frame(
+                    &ctx,
                     egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(
                             egui::Pos2::ZERO,
                             Vec2::new(900.0, 600.0),
                         )),
-                        modifiers,
                         events,
                         ..Default::default()
                     },
@@ -4270,6 +4267,7 @@ mod tests {
                 frame(vec![
                     egui::Event::PointerMoved(egui::pos2(700.0, 250.0)),
                     egui::Event::MouseWheel {
+                        source: egui::MouseWheelSource::Unknown,
                         phase: egui::TouchPhase::Move,
                         unit: egui::MouseWheelUnit::Point,
                         delta: egui::vec2(0.0, -240.0),
@@ -4338,7 +4336,6 @@ mod tests {
         let mut app = FolderApp {
             sync: None,
             show_sync: false,
-            frost: None,
             app_icon: ctx.load_texture(
                 "test",
                 egui::ColorImage::from_rgba_unmultiplied([1, 1], &[0; 4]),
@@ -4542,7 +4539,8 @@ mod tests {
         let mut active = 3;
         let mut actions = vec![];
         let mut frame = |events| {
-            ctx.run_ui(
+            crate::test_frame(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -4606,7 +4604,8 @@ mod tests {
         let mut pane = Pane::new(1, Location::Virtual(0));
         let mut active = 1;
         let mut frame = |pane: &mut Pane, events| {
-            let output = ctx.run_ui(
+            let output = crate::test_frame(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -4681,7 +4680,7 @@ mod tests {
             pane.filter = query.into();
             pane.search_deadline = Some(Instant::now());
             let mut actions = vec![];
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = crate::test_frame(&ctx, egui::RawInput::default(), |ui| {
                 Viewer {
                     root: &root,
                     cache: &mut cache,
@@ -4722,7 +4721,8 @@ mod tests {
             let mut actions = Vec::new();
             let mut target = egui::Pos2::ZERO;
             for dropped in [false, true] {
-                let _ = ctx.run_ui(
+                let _ = crate::test_frame(
+                    &ctx,
                     egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(
                             egui::Pos2::ZERO,
@@ -4731,14 +4731,8 @@ mod tests {
                         events: vec![egui::Event::PointerMoved(target)],
                         dropped_files: if dropped {
                             vec![
-                                egui::DroppedFile {
-                                    path: Some(PathBuf::from("C:/source.rs")),
-                                    ..Default::default()
-                                },
-                                egui::DroppedFile {
-                                    path: Some(PathBuf::from("C:/source-folder")),
-                                    ..Default::default()
-                                },
+                                crate::dropped_file("C:/source.rs"),
+                                crate::dropped_file("C:/source-folder"),
                             ]
                         } else {
                             vec![]
@@ -4829,17 +4823,21 @@ mod tests {
             let mut expanded = HashSet::new();
             let mut active = 1;
             let mut actions = Vec::new();
-            let mut frame = |events: Vec<egui::Event>| {
-                let output = ctx.run_ui(
+            let mut frame = |mut events: Vec<egui::Event>| {
+                events.insert(
+                    0,
+                    egui::Event::ModifiersChanged(egui::Modifiers {
+                        shift: moving,
+                        ..Default::default()
+                    }),
+                );
+                let output = crate::test_frame(
+                    &ctx,
                     egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(
                             egui::Pos2::ZERO,
                             Vec2::new(1400.0, 900.0),
                         )),
-                        modifiers: egui::Modifiers {
-                            shift: moving,
-                            ..Default::default()
-                        },
                         events,
                         ..Default::default()
                     },
@@ -4939,7 +4937,8 @@ mod tests {
             egui_dock::DockState::new((1..=12).map(|id| Pane::new(id, Location::Empty)).collect());
         let mut active = 1;
         let mut frame = |events| {
-            let _ = ctx.run_ui(
+            let _ = crate::test_frame(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -5001,7 +5000,8 @@ mod tests {
             kind: Kind::Folder(vec![]),
         };
         let frame = |cache: &mut DirectoryCache, pane: &mut Pane| {
-            ctx.run_ui(
+            crate::test_frame(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -5084,7 +5084,8 @@ mod tests {
             modal: false,
         };
         let started = Instant::now();
-        let output = ctx.run_ui(
+        let output = crate::test_frame(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -5103,7 +5104,9 @@ mod tests {
         let rebuild = started.elapsed();
         let started = Instant::now();
         for _ in 0..20 {
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| viewer.ui(ui, &mut pane));
+            let _ = crate::test_frame(&ctx, egui::RawInput::default(), |ui| {
+                viewer.ui(ui, &mut pane)
+            });
         }
         println!(
             "100k cached entries: rebuild={rebuild:?}; warm frame average={:?}; shapes={}",

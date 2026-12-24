@@ -12,12 +12,13 @@ anyhow = "1"
 blake3 = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive"] }
-egui = "0.35"
-egui-phosphor = "0.13"
+nkg-ui = { path = "../nkg-ui/native" }
+egui = "0.38.1"
+egui-phosphor = "0.15"
 image = { version = "0.25", default-features = false, features = ["webp", "png", "jpeg", "gif", "bmp"] }
 pulldown-cmark = { version = "0.13", default-features = false }
-eframe = { version = "0.35", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
-egui_dock = { version = "0.20.1", features = ["serde"] }
+eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "default_fonts", "accesskit", "clipboard", "links"] }
+egui_dock = { version = "0.23", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 rfd = "0.17"

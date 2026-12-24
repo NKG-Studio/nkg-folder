@@ -1228,7 +1228,8 @@ mod tests {
             ..GlobalSearch::default()
         };
         let frame = |search: &mut GlobalSearch, events| {
-            let _ = ctx.run_ui(
+            let _ = crate::test_frame(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -1366,7 +1367,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(Default::default(), |_| {
+        let _ = crate::test_frame(&ctx, Default::default(), |_| {
             view.show(&ctx);
         });
         assert_eq!(view.results.total, 850);
@@ -1388,7 +1389,8 @@ mod tests {
         search.open(Some(cache.clone()));
         let frame = |search: &mut GlobalSearch, events| {
             let mut action = None;
-            let output = ctx.run_ui(
+            let output = crate::test_frame(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -1405,7 +1407,7 @@ mod tests {
         };
         frame(&mut search, vec![]);
         let (output, _) = frame(&mut search, vec![]);
-        assert!(ctx.memory(|memory| memory.has_focus(egui::Id::new("global-search-input"))));
+        assert!(ctx.memory(|memory| memory.has_focus(egui::Id::unique("global-search-input"))));
         assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
             egui::Shape::Text(text) if text.galley.job.text == "索引未启动")));
         frame(&mut search, vec![egui::Event::Text("config".into())]);
@@ -1546,7 +1548,7 @@ impl GlobalSearch {
                 }
             }
         }
-        let response = egui::Modal::new(egui::Id::new("global-file-search")).show(ctx, |ui| {
+        let response = egui::Modal::new(egui::Id::unique("global-file-search")).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 64.0).clamp(280.0, 940.0));
             let mut start = false;
             ui.horizontal(|ui| {
@@ -1571,7 +1573,7 @@ impl GlobalSearch {
             ui.add_space(3.0);
             let input = ui.add(
                 egui::TextEdit::singleline(&mut self.query)
-                    .id(egui::Id::new("global-search-input"))
+                    .id(egui::Id::unique("global-search-input"))
                     .margin(egui::Margin::symmetric(7, 5))
                     .hint_text("搜索文件或文件夹…")
                     .desired_width(f32::INFINITY),
@@ -1678,7 +1680,7 @@ impl GlobalSearch {
                                 }
                                 response.widget_info(|| {
                                     egui::WidgetInfo::selected(
-                                        egui::WidgetType::SelectableLabel,
+                                        egui::Role::Button,
                                         ui.is_enabled(),
                                         self.selected == row,
                                         format!("{title} {path}"),

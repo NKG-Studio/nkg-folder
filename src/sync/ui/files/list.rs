@@ -302,15 +302,14 @@ mod tests {
                     ..Default::default()
                 };
                 if drop {
-                    input.modifiers.shift = true;
+                    input
+                        .events
+                        .push(egui::Event::ModifiersChanged(egui::Modifiers::SHIFT));
                     for path in ["C:/source.txt", "C:/game-dev-study-4"] {
-                        input.dropped_files.push(DroppedFile {
-                            path: Some(path.into()),
-                            ..Default::default()
-                        });
+                        input.dropped_files.push(crate::dropped_file(path));
                     }
                 }
-                let _ = ctx.run_ui(input, |ui| {
+                let _ = crate::test_frame(&ctx, input, |ui| {
                     if !drop {
                         point = ui.cursor().min
                             + vec2(90., if dest == Some("notes/art") { 37. } else { 160. });

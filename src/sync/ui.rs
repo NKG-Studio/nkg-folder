@@ -669,7 +669,7 @@ impl App {
             return;
         };
         let mut job = None;
-        let result = Modal::new(Id::new("sync-confirmation")).show(ctx, |ui| {
+        let result = Modal::new(Id::unique("sync-confirmation")).show(ctx, |ui| {
             ui.set_width(380.);
             let (label, ready) = match confirm {
                 Confirm::Delete { report, typed } => {

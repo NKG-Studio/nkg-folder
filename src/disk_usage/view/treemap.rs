@@ -121,7 +121,8 @@ impl TreeView {
             let row = i + focus.first;
             let painter = ui.painter_at(rect);
             if i == n {
-                let response = ui.interact(rect, ui.id().with(("group", id, row)), Sense::click());
+                let response =
+                    ui.interact(rect, ui.scope_id().with(("group", id, row)), Sense::click());
                 painter.rect_filled(rect, crate::theme::RADIUS, OTHER);
                 if rect.width() > 50. && rect.height() > 20. {
                     painter.text(
@@ -161,8 +162,11 @@ impl TreeView {
                 header.max.y = rect.top() + 24.;
                 painter.rect_filled(header, crate::theme::RADIUS, fill);
             }
-            let response =
-                ui.interact(header, ui.id().with(("disk-tile", id, row)), Sense::click());
+            let response = ui.interact(
+                header,
+                ui.scope_id().with(("disk-tile", id, row)),
+                Sense::click(),
+            );
             let selected = self.selected == Some((id, row));
             let hovered = response.hovered();
             if response.clicked() || response.secondary_clicked() {

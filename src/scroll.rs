@@ -38,7 +38,7 @@ fn fading<R>(
                 (overflow.y > 0. && p.x >= rect.right() - EDGE)
                     || (overflow.x > 0. && p.y >= rect.bottom() - EDGE)
             });
-        (near, over && i.smooth_scroll_delta != egui::Vec2::ZERO)
+        (near, over && i.smooth_scroll_delta() != egui::Vec2::ZERO)
     });
     let alpha = visibility(ui, id.with("handle"), near, moving);
     let original = ui.spacing().scroll;
@@ -110,7 +110,8 @@ fn scrolling_or_approaching_the_edge_reveals_an_overlay_without_reflow() {
     let mut frame = |events| {
         time += 1. / 60.;
         let mut offset = 0.;
-        let output = ctx.run_ui(
+        let output = crate::test_frame(
+            &ctx,
             RawInput {
                 time: Some(time),
                 screen_rect: Some(screen),
@@ -123,7 +124,7 @@ fn scrolling_or_approaching_the_edge_reveals_an_overlay_without_reflow() {
                     .overlay(ui)
                     .show(|ui| ui.set_min_height(1200.));
                 assert_eq!(out.inner_rect, screen);
-                offset = out.state.offset.y;
+                offset = out.state.clamped_offset().y;
             },
         );
         let alpha = output
@@ -166,6 +167,7 @@ fn scrolling_or_approaching_the_edge_reveals_an_overlay_without_reflow() {
     }
     assert_eq!(frame(vec![]).1, 0);
     frame(vec![Event::MouseWheel {
+        source: egui::MouseWheelSource::Unknown,
         unit: egui::MouseWheelUnit::Point,
         delta: vec2(0., -40.),
         modifiers: Default::default(),
@@ -190,7 +192,7 @@ pub(crate) fn tabs(ui: &mut Ui, dock: &mut egui_dock::DockState<crate::model::Pa
             continue;
         };
         let bounds = |pane: &crate::model::Pane| {
-            ui.data(|d| d.get_temp::<TabBounds>(Id::new(("tab-bounds", pane.id))))
+            ui.data(|d| d.get_temp::<TabBounds>(Id::unique(("tab-bounds", pane.id))))
         };
         let (Some(first), Some(last)) = (bounds(first), bounds(last)) else {
             continue;
@@ -202,7 +204,7 @@ pub(crate) fn tabs(ui: &mut Ui, dock: &mut egui_dock::DockState<crate::model::Pa
             continue;
         }
         let track = Rect::from_min_size(first.clipped.left_bottom(), egui::vec2(visible, 6.));
-        let id = ui.id().with(("tab-scroll", path));
+        let id = ui.scope_id().with(("tab-scroll", path));
         let mut strip = ui.new_child(egui::UiBuilder::new().layer_id(first.layer).max_rect(track));
         strip.set_clip_rect(track);
         let style = ui.spacing().scroll;
@@ -225,7 +227,8 @@ pub(crate) fn tabs(ui: &mut Ui, dock: &mut egui_dock::DockState<crate::model::Pa
             first.layer,
             Rect::from_min_max(first.clipped.left_top(), last.clipped.right_bottom()),
         );
-        let delta = ui.input(|i| i.smooth_scroll_delta.x + i.smooth_scroll_delta.y);
+        let scroll = ui.input(|i| i.smooth_scroll_delta());
+        let delta = scroll.x + scroll.y;
         let old = leaf.scroll;
         if handle.dragged() {
             leaf.scroll -= handle.drag_delta().x * overflow / travel;

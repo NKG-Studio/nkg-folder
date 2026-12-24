@@ -6,7 +6,7 @@
 
 ## 安装与使用
 
-在 Windows x64 上安装 Rust MSVC 工具链和 Visual Studio C++ Build Tools。将 `nkg-folder` 与 `nkg-oss` 放在同一个父目录下，后者提供同步引擎和协议。进入 `nkg-folder` 运行：
+在 Windows x64 上安装 Rust 1.95 或更新的 MSVC 工具链和 Visual Studio C++ Build Tools。将 `nkg-folder`、[nkg-oss](https://github.com/NKG-Studio/nkg-oss) 和 [nkg-ui](https://github.com/NKG-Studio/nkg-ui) 放在同一个父目录下，分别提供文件工作区、同步引擎和 wgpu 界面组件。进入 `nkg-folder` 运行：
 
 ```powershell
 cargo run --release
@@ -15,6 +15,7 @@ cargo run --release
 以后可直接打开 `target/release/nkg-virtual-folder.exe`。后台访问受保护目录时会请求管理员权限，拒绝后仍可浏览普通目录。
 
 - 点击右上角的设置齿轮可切换界面主题、查看访问权限或打开使用帮助。工作区不再常驻底栏，文件进度和异常在顶部提示。同步状态在「云同步」中查看。
+- 默认 Resa 主题下，工作区和云同步共用一层缓慢流动的青蓝紫渐变。背景不跟随鼠标，切到其他窗口或最小化后暂停。其他主题保持静态。
 - 列表和预览的滚动条不占空间。滚动或把指针移到内容边缘即可显示并拖动；标签太多时，悬停标签栏可横向滚动，也可拖动下沿的滑块。
 - 在虚拟面板点「文件夹＋」，将文件拖进去建立引用。移除引用不会删除原件。
 - 拖到真实目录时默认复制，按住 `Shift` 则移动。删除真实文件会影响磁盘上的原件。

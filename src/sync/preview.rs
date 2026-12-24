@@ -682,7 +682,7 @@ mod tests {
         let Pixels::Decoded(image) = picture.pixels else {
             panic!()
         };
-        assert_eq!(image.size, [TEXTURE_SIDE as usize, 1]);
+        assert_eq!(image.resolution(), [TEXTURE_SIDE as usize, 1]);
     }
 
     #[test]

@@ -6,7 +6,6 @@ mod clipboard;
 mod disk_usage;
 mod drag_drop;
 mod files;
-mod frost;
 mod global_search;
 #[cfg(windows)]
 mod mft;
@@ -122,6 +121,33 @@ fn main() -> eframe::Result {
         },
         Box::new(move |cc| Ok(Box::new(app::FolderApp::new(cc, config_directory, options)))),
     )
+}
+
+#[cfg(test)]
+fn test_frame(
+    ctx: &egui::Context,
+    input: egui::RawInput,
+    draw: impl FnMut(&mut egui::Ui),
+) -> egui::FullOutput {
+    let mut output = ctx.run_ui(input, draw);
+    // These tests inspect shapes and interactions without a GPU texture consumer.
+    output.textures_delta.clear();
+    output
+}
+
+#[cfg(test)]
+fn dropped_file(path: &str) -> egui::DroppedFileHandle {
+    #[derive(Debug)]
+    struct NativeFile(std::path::PathBuf);
+    impl egui::DroppedFile for NativeFile {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            panic!("dispatching a drop must not read file contents")
+        }
+    }
+    std::sync::Arc::new(NativeFile(path.into()))
 }
 
 #[cfg(all(test, windows))]
