@@ -35,7 +35,9 @@ pub(crate) fn drop_files(paths: &[PathBuf]) -> Result<Vec<u8>, String> {
 fn move_effect(bytes: &[u8]) -> Result<bool, String> {
     let effect = u32::from_le_bytes(bytes.try_into().map_err(|_| "剪贴板移动标志无效。")?);
     match effect {
-        1 | 3 => Ok(false),
+        // Explorer advertises COPY | LINK (5) for Ctrl+C. Prefer a real
+        // copy whenever allowed; never turn a mixed effect into a move.
+        1 | 3 | 5 | 7 => Ok(false),
         2 => Ok(true),
         _ => Err("剪贴板请求创建链接，当前粘贴操作仅支持复制或移动。".into()),
     }
@@ -108,6 +110,56 @@ pub fn finish_move(_: u32) -> Result<(), String> {
     Ok(())
 }
 
+// egui-winit consumes Ctrl+V even when the clipboard has files but no text.
+// Preserve that key-down in our own window, without polling global keyboard state.
+#[cfg(windows)]
+mod file_paste {
+    use std::cell::Cell;
+    use windows::Win32::{
+        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        UI::{
+            Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_V},
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+            WindowsAndMessaging::{WM_KEYDOWN, WM_NCDESTROY},
+        },
+    };
+
+    thread_local!(static PASTE: Cell<bool> = const { Cell::new(false) });
+
+    unsafe extern "system" fn key_proc(
+        hwnd: HWND,
+        msg: u32,
+        key: WPARAM,
+        data: LPARAM,
+        id: usize,
+        _: usize,
+    ) -> LRESULT {
+        if msg == WM_KEYDOWN
+            && key.0 == VK_V.0 as usize
+            && data.0 & (1 << 30) == 0
+            && unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0
+            && clipboard_win::is_format_avail(clipboard_win::formats::CF_HDROP)
+        {
+            PASTE.set(true);
+        }
+        if msg == WM_NCDESTROY {
+            let _ = unsafe { RemoveWindowSubclass(hwnd, Some(key_proc), id) };
+        }
+        unsafe { DefSubclassProc(hwnd, msg, key, data) }
+    }
+
+    pub fn install(window: isize) -> bool {
+        unsafe { SetWindowSubclass(HWND(window as *mut _), Some(key_proc), 1, 0).as_bool() }
+    }
+
+    pub fn take() -> bool {
+        PASTE.replace(false)
+    }
+}
+
+#[cfg(windows)]
+pub(crate) use file_paste::{install as install_file_paste, take as take_file_paste};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -116,6 +168,8 @@ mod tests {
         assert!(move_effect(&2_u32.to_le_bytes()).unwrap());
         assert!(!move_effect(&1_u32.to_le_bytes()).unwrap());
         assert!(!move_effect(&3_u32.to_le_bytes()).unwrap());
+        assert!(!move_effect(&5_u32.to_le_bytes()).unwrap());
+        assert!(!move_effect(&7_u32.to_le_bytes()).unwrap());
         assert!(move_effect(&4_u32.to_le_bytes()).is_err());
         assert!(move_effect(&[2]).is_err());
     }

@@ -13,9 +13,29 @@ mod mft;
 mod model;
 mod search;
 mod shell_menu;
+mod sync;
 mod theme;
 
-fn config_directory() -> Result<std::path::PathBuf, String> {
+use clap::Parser;
+
+#[derive(Parser)]
+#[command(version, about = "NKG Virtual Folder · 虚拟工作区与云同步")]
+struct Options {
+    /// 在托盘启动，不请求管理员权限
+    #[arg(long)]
+    background: bool,
+    /// 直接进入云同步面板
+    #[arg(long)]
+    sync: bool,
+    /// 使用独立的同步配置和对应的虚拟工作区
+    #[arg(long)]
+    config: Option<std::path::PathBuf>,
+    /// 只使用当前用户权限
+    #[arg(long)]
+    standard: bool,
+}
+
+fn local_app_data() -> Result<std::path::PathBuf, String> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStringExt;
@@ -35,18 +55,25 @@ fn config_directory() -> Result<std::path::PathBuf, String> {
         if !directory.is_absolute() {
             return Err("Windows 返回的配置目录不是绝对路径".into());
         }
-        Ok(directory.join("NkgFolder"))
+        Ok(directory)
     }
     #[cfg(not(windows))]
     Err("此程序仅支持 Windows 配置目录".into())
+}
+
+fn config_directory() -> Result<std::path::PathBuf, String> {
+    local_app_data().map(|dir| dir.join("NkgFolder"))
 }
 
 fn main() -> eframe::Result {
     if backend::worker_entry() {
         return Ok(());
     }
-    backend::initialize();
-    let config_directory = match config_directory() {
+    let mut options = Options::parse();
+    if !options.standard && !options.background && !options.sync && options.config.is_none() {
+        backend::initialize();
+    }
+    let mut config_directory = match config_directory() {
         Ok(path) => path,
         Err(error) => {
             rfd::MessageDialog::new()
@@ -57,6 +84,27 @@ fn main() -> eframe::Result {
             return Ok(());
         }
     };
+    // A custom profile must not share panel history or cloud links with the
+    // default workspace. Never use a caller-provided directory for the index.
+    if let Some(config) = &mut options.config {
+        match std::path::absolute(&*config) {
+            Ok(path) => *config = path,
+            Err(err) => {
+                rfd::MessageDialog::new()
+                    .set_title("无法解析同步配置路径")
+                    .set_description(err.to_string())
+                    .set_level(rfd::MessageLevel::Error)
+                    .show();
+                return Ok(());
+            }
+        }
+        if !nkg_client::default_config_path().is_ok_and(|p| model::same_path(&p, config)) {
+            let profile = blake3::hash(config.as_os_str().as_encoded_bytes());
+            config_directory = config_directory
+                .join("profiles")
+                .join(profile.to_hex().as_str());
+        }
+    }
     eframe::run_native(
         "NKG Virtual Folder",
         eframe::NativeOptions {
@@ -71,7 +119,7 @@ fn main() -> eframe::Result {
                 .with_drag_and_drop(true),
             ..Default::default()
         },
-        Box::new(move |cc| Ok(Box::new(app::FolderApp::new(cc, config_directory)))),
+        Box::new(move |cc| Ok(Box::new(app::FolderApp::new(cc, config_directory, options)))),
     )
 }
 

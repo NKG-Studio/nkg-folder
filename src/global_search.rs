@@ -1377,17 +1377,14 @@ mod tests {
     #[test]
     fn modal_focus_results_enter_and_escape() {
         let ctx = egui::Context::default();
-        let mut search = GlobalSearch {
-            open: true,
-            focus: true,
-            query: "config".into(),
-            results: Results {
-                total: 1,
-                hits: vec![Hit::new(PathBuf::from("C:/config.rs"), false)],
-                ..Results::default()
-            },
-            ..GlobalSearch::default()
-        };
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join(CACHE_NAME);
+        let root = temp.path().join("files");
+        fs::create_dir(&root).unwrap();
+        let file = root.join("config.rs");
+        fs::write(&file, b"").unwrap();
+        let mut search = GlobalSearch::default();
+        search.open(Some(cache.clone()));
         let frame = |search: &mut GlobalSearch, events| {
             let mut action = None;
             let output = ctx.run_ui(
@@ -1400,7 +1397,7 @@ mod tests {
                     ..Default::default()
                 },
                 |_| {
-                    action = search.show(&ctx);
+                    action = search.show_with_roots(&ctx, || vec![root.clone()]);
                 },
             );
             (output, action)
@@ -1409,7 +1406,9 @@ mod tests {
         let (output, _) = frame(&mut search, vec![]);
         assert!(ctx.memory(|memory| memory.has_focus(egui::Id::new("global-search-input"))));
         assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
-            egui::Shape::Text(text) if text.galley.job.text.contains("C:/config.rs"))));
+            egui::Shape::Text(text) if text.galley.job.text == "索引未启动")));
+        frame(&mut search, vec![egui::Event::Text("config".into())]);
+        assert!(search.engine.is_none() && search.deadline.is_none() && !cache.exists());
         let key = |key| {
             vec![egui::Event::Key {
                 key,
@@ -1420,12 +1419,24 @@ mod tests {
             }]
         };
         let (_, action) = frame(&mut search, key(egui::Key::Enter));
-        assert!(
-            matches!(action, Some(Selection::Open(hit)) if hit.path == Path::new("C:/config.rs"))
-        );
-        assert!(!search.open);
-        search.open = true;
+        assert!(action.is_none());
+        let stop = search.engine.as_ref().unwrap().stop.clone();
+        wait(search.engine.as_ref().unwrap(), |i| !i.scanning);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while search.results.hits.is_empty() {
+            frame(&mut search, vec![]);
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        let (output, _) = frame(&mut search, vec![]);
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(text) if text.galley.job.text.contains("config.rs"))));
+        let (_, action) = frame(&mut search, key(egui::Key::Enter));
+        assert!(matches!(action, Some(Selection::Open(hit)) if hit.path == file));
+        assert!(!search.open && stop.load(Ordering::Relaxed));
+        search.open(Some(cache));
         frame(&mut search, vec![]);
+        assert!(search.engine.is_none() && search.results.hits.is_empty());
         frame(&mut search, key(egui::Key::Escape));
         assert!(!search.open);
     }
@@ -1436,6 +1447,7 @@ pub struct GlobalSearch {
     pub open: bool,
     focus: bool,
     query: String,
+    cache: Option<PathBuf>,
     engine: Option<Engine>,
     results: Results,
     pending: bool,
@@ -1465,19 +1477,29 @@ impl GlobalSearch {
         }
     }
 
-    pub fn warm(&mut self, cache: Option<PathBuf>, ctx: &egui::Context) {
-        if self.engine.is_none() {
-            self.engine = Some(Engine::start(local_roots(), cache, ctx.clone()));
-        }
-    }
-
-    pub fn open(&mut self, cache: Option<PathBuf>, ctx: &egui::Context) {
+    pub fn open(&mut self, cache: Option<PathBuf>) {
         self.open = true;
         self.focus = true;
-        self.warm(cache, ctx);
+        self.cache = cache;
+    }
+
+    pub fn close(&mut self) {
+        // Dropping the engine cancels both indexing and the live filesystem watches.
+        *self = Self {
+            query: std::mem::take(&mut self.query),
+            ..Self::default()
+        };
     }
 
     pub fn show(&mut self, ctx: &egui::Context) -> Option<Selection> {
+        self.show_with_roots(ctx, local_roots)
+    }
+
+    fn show_with_roots(
+        &mut self,
+        ctx: &egui::Context,
+        roots: impl FnOnce() -> Vec<PathBuf>,
+    ) -> Option<Selection> {
         if !self.open {
             return None;
         }
@@ -1525,19 +1547,23 @@ impl GlobalSearch {
         }
         let response = egui::Modal::new(egui::Id::new("global-file-search")).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 64.0).clamp(280.0, 940.0));
+            let mut start = false;
             ui.horizontal(|ui| {
                 ui.heading("全电脑搜索");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("关闭  Esc").clicked() {
                         self.open = false;
                     }
-                    if ui
-                        .add_enabled(!self.scanning, egui::Button::new("重建索引"))
-                        .clicked()
-                        && let Some(engine) = &self.engine
-                    {
-                        engine.rebuild.store(true, Ordering::Relaxed);
-                        self.scanning = true;
+                    if let Some(engine) = &self.engine {
+                        if ui
+                            .add_enabled(!self.scanning, egui::Button::new("重建索引"))
+                            .clicked()
+                        {
+                            engine.rebuild.store(true, Ordering::Relaxed);
+                            self.scanning = true;
+                        }
+                    } else {
+                        start = ui.button("启动索引").clicked();
                     }
                 });
             });
@@ -1559,14 +1585,33 @@ impl GlobalSearch {
                 self.results = Results::default();
                 self.pending = false;
                 self.selected = 0;
+                self.deadline =
+                    (self.engine.is_some() && !self.query.trim().is_empty()).then(Instant::now);
+            }
+            if self.engine.is_none()
+                && self.open
+                && (start
+                    || (input.lost_focus()
+                        && !self.query.trim().is_empty()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))))
+            {
+                self.engine = Some(Engine::start(roots(), self.cache.take(), ctx.clone()));
+                self.scanning = true;
                 self.deadline = (!self.query.trim().is_empty()).then(Instant::now);
+                input.request_focus();
             }
             if !self.failure.is_empty() {
                 ui.colored_label(ui.visuals().error_fg_color, &self.failure);
             }
             ui.separator();
             let height = (ctx.content_rect().height() - 180.0).clamp(100.0, 480.0);
-            if self.query.trim().is_empty() {
+            if self.engine.is_none() {
+                ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
+                    ui.centered_and_justified(|ui| {
+                        ui.weak("输入名称后按 Enter，或点击「启动索引」开始搜索");
+                    });
+                });
+            } else if self.query.trim().is_empty() {
                 ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
                     ui.centered_and_justified(|ui| {
                         ui.weak("输入名称搜索本机文件 · ↑ ↓ 选择 · Enter 打开");
@@ -1689,8 +1734,12 @@ impl GlobalSearch {
                 if self.scanning {
                     ui.spinner();
                 }
-                ui.weak(format!("已索引 {} 项", self.count));
-                if !self.query.trim().is_empty() {
+                if self.engine.is_none() {
+                    ui.weak("索引未启动");
+                } else {
+                    ui.weak(format!("已索引 {} 项", self.count));
+                }
+                if self.engine.is_some() && !self.query.trim().is_empty() {
                     ui.weak(format!(
                         "· {}{} 个匹配 · {:.1} ms",
                         if self.pending { "≥" } else { "" },
@@ -1711,17 +1760,8 @@ impl GlobalSearch {
                 });
             });
         });
-        if response.should_close() || action.is_some() {
-            self.open = false;
-        }
-        if !self.open {
-            if self.pending
-                && let Some(engine) = &self.engine
-            {
-                engine.ticket.fetch_add(1, Ordering::Relaxed);
-                self.deadline = Some(Instant::now());
-                self.pending = false;
-            }
+        if response.should_close() || action.is_some() || !self.open {
+            self.close();
             return action;
         }
         if let Some(deadline) = self.deadline {

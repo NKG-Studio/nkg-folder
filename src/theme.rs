@@ -45,7 +45,7 @@ impl Theme {
                 0x393e4b,
                 0x503b35,
                 0xebedf4,
-                0x9fa3b1,
+                0xa5aab9,
                 0xff975f,
                 0xffffff,
             ),
@@ -110,7 +110,12 @@ impl Theme {
         let v = &mut style.visuals;
         v.override_text_color = Some(rgb(text));
         v.weak_text_color = Some(rgb(muted));
-        v.panel_fill = if self == Self::Resa { TINT } else { rgb(panel) };
+        // Resa shares one uninterrupted backdrop across the workspace and sync pages.
+        v.panel_fill = if self == Self::Resa {
+            Color32::TRANSPARENT
+        } else {
+            rgb(panel)
+        };
         v.window_fill = rgb(surface);
         v.text_edit_bg_color = Some(rgb(input));
         // egui_dock draws its own horizontal bar with extreme_bg_color and
@@ -207,23 +212,46 @@ impl Theme {
                 .rect_filled(rect, 0, ui.visuals().text_edit_bg_color());
             return;
         }
-        let mut mesh = egui::Mesh::default();
-        for (pos, color) in [
-            (rect.left_top(), Color32::from_rgb(54, 49, 61)),
-            (rect.right_top(), Color32::from_rgb(29, 43, 58)),
-            (rect.left_bottom(), Color32::from_rgb(24, 34, 45)),
-            (rect.right_bottom(), Color32::from_rgb(30, 27, 36)),
-            (rect.center(), INK),
-        ] {
-            mesh.colored_vertex(pos, color);
-        }
-        mesh.indices.extend([0, 1, 4, 1, 3, 4, 3, 2, 4, 2, 0, 4]);
-        ui.painter().add(mesh);
+        // Keep colour in the body of the panes, not just behind the title bar.
+        // Linear filtering between texel centres gives a continuous, low-light wash.
+        let key = egui::Id::new("resa-backdrop");
+        let texture = ui
+            .data(|d| d.get_temp::<egui::TextureHandle>(key))
+            .unwrap_or_else(|| {
+                let rgb = Color32::from_rgb;
+                let image = egui::ColorImage::new(
+                    [3, 3],
+                    vec![
+                        rgb(19, 51, 56),
+                        rgb(26, 40, 65),
+                        rgb(40, 33, 55),
+                        rgb(17, 43, 52),
+                        rgb(23, 28, 44),
+                        rgb(55, 34, 63),
+                        rgb(43, 29, 42),
+                        rgb(22, 24, 36),
+                        rgb(18, 30, 42),
+                    ],
+                );
+                let texture =
+                    ui.ctx()
+                        .load_texture("resa-backdrop", image, egui::TextureOptions::LINEAR);
+                ui.data_mut(|d| d.insert_temp(key, texture.clone()));
+                texture
+            });
+        let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)).shrink(1. / 6.);
+        ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
     }
 }
 
 pub(crate) fn glass(ui: &egui::Ui) -> egui::Frame {
-    egui::Frame::window(ui.style()).fill(ui.visuals().panel_fill)
+    let frame = egui::Frame::window(ui.style()).fill(ui.visuals().panel_fill);
+    // A window shadow also darkens the entire interior of a transparent frame.
+    if frame.fill == Color32::TRANSPARENT {
+        frame.shadow(egui::epaint::Shadow::NONE)
+    } else {
+        frame
+    }
 }
 
 pub(crate) fn accent_ink(ui: &egui::Ui) -> Color32 {

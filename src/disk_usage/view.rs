@@ -267,6 +267,14 @@ impl DiskUsage {
         });
     }
 
+    pub fn close(&mut self) {
+        self.open = false;
+        self.picker = None;
+        self.discovery = None;
+        self.stop();
+        self.root = None;
+    }
+
     fn stop(&mut self) {
         self.session = None;
         self.status = "已停止".into();
@@ -506,7 +514,7 @@ impl DiskUsage {
                     };
                 }
             } else {
-                ui.label("选择要扫描的磁盘");
+                ui.label("选择磁盘或目录开始扫描，关闭窗口即停止");
                 let height = ui.available_height();
                 let mut selected = None;
                 egui::ScrollArea::vertical()
@@ -623,16 +631,7 @@ impl DiskUsage {
             }
         }
         if (!confirming && response.should_close()) || !self.open || locate.is_some() {
-            self.confirmation = None;
-            self.tree.selected = None;
-            self.open = false;
-            self.picker = None;
-            if self.tree.branches.is_empty()
-                || self.tree.branches.values().any(|branch| branch.loading)
-            {
-                self.stop();
-                self.root = None;
-            }
+            self.close();
         }
         locate
     }
@@ -878,11 +877,14 @@ mod tests {
         std::fs::write(child.join("large.bin"), vec![1; 9000]).unwrap();
         let ctx = egui::Context::default();
         crate::theme::Theme::Vscode.apply(&ctx);
-        let mut view = DiskUsage {
-            open: true,
-            ..Default::default()
-        };
+        let mut view = DiskUsage::default();
+        view.open(&ctx);
+        let _ = ctx.run_ui(Default::default(), |_| {
+            view.show(&ctx, Some(temp.path()), false);
+        });
+        assert!(view.root.is_none() && view.session.is_none());
         view.start(temp.path().to_owned(), &ctx);
+        let cancel = view.session.as_ref().unwrap().cancel.clone();
         let wait = |view: &mut DiskUsage, count| {
             let start = Instant::now();
             while view.tree.count != count {
@@ -1020,7 +1022,10 @@ mod tests {
             click(&mut view, file),
             Some((child.join("large.bin"), false))
         );
-        assert!(!view.open);
+        assert!(!view.open && cancel.load(std::sync::atomic::Ordering::Relaxed));
+        view.open(&ctx);
+        frame(&mut view, vec![]);
+        assert!(view.root.is_none() && view.session.is_none());
     }
 
     #[test]

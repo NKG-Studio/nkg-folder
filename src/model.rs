@@ -7,11 +7,27 @@ use std::{
     path::{Path, PathBuf},
 };
 
+// A virtual reference is not a local path and carries no credentials. Only
+// the active sync profile may resolve it, never a profile selected by JSON.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct CloudFile {
+    pub server: String,
+    pub vault: String,
+    pub path: String,
+}
+
+impl CloudFile {
+    pub fn matches(&self, cfg: &nkg_client::Config) -> bool {
+        self.server == cfg.server.trim_end_matches('/') && self.vault == cfg.vault
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub enum Kind {
     Folder(Vec<Node>),
     File(Vec<PathBuf>),
     Link { path: PathBuf, directory: bool },
+    Cloud(CloudFile),
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -27,6 +43,7 @@ impl Node {
             Kind::Folder(children) => children.iter().flat_map(Node::real_paths).collect(),
             Kind::File(paths) => paths.clone(),
             Kind::Link { path, .. } => vec![path.clone()],
+            Kind::Cloud(_) => Vec::new(),
         }
     }
     pub fn find(&self, id: u64) -> Option<&Node> {
@@ -122,7 +139,9 @@ impl Node {
                     }
                 }
             }
-            Kind::Link { .. } => return Err("请拖到虚拟文件夹或虚拟文件上。".into()),
+            Kind::Link { .. } | Kind::Cloud(_) => {
+                return Err("请拖到虚拟文件夹或虚拟文件上。".into());
+            }
         }
         Ok(count)
     }
@@ -383,6 +402,27 @@ impl Default for Workspace {
 }
 
 impl Workspace {
+    pub fn pin_cloud(&mut self, file: CloudFile) -> Result<(), String> {
+        nkg_protocol::validate_path(&file.path).map_err(|e| e.to_string())?;
+        let Kind::Folder(children) = &mut self.root.kind else {
+            return Err("工作区根目录不可用".into());
+        };
+        if children
+            .iter()
+            .any(|n| matches!(&n.kind, Kind::Cloud(other) if other == &file))
+        {
+            return Err("工作区顶层已有此云端引用".into());
+        }
+        let id = self.next_id;
+        self.next_id = id.checked_add(1).ok_or("工作区编号已用尽")?;
+        children.push(Node {
+            id,
+            name: file.path.rsplit('/').next().unwrap().to_owned(),
+            kind: Kind::Cloud(file),
+        });
+        Ok(())
+    }
+
     pub fn open_workspace_folder(&mut self, location: Location) -> u64 {
         let target = self.dock.focused_leaf().or_else(|| {
             self.dock
@@ -465,10 +505,10 @@ impl Workspace {
             if !ids.insert(n.id) || n.id >= next {
                 return false;
             }
-            if let Kind::Folder(c) = &n.kind {
-                c.iter().all(|n| check(n, ids, next))
-            } else {
-                true
+            match &n.kind {
+                Kind::Folder(c) => c.iter().all(|n| check(n, ids, next)),
+                Kind::Cloud(file) => nkg_protocol::validate_path(&file.path).is_ok(),
+                _ => true,
             }
         }
         if state.root.id != 0
@@ -537,6 +577,45 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_reference_is_scoped_and_cannot_become_a_disk_operation() {
+        let mut state = Workspace::default();
+        let mut cfg = nkg_client::Config {
+            server: "https://sync.example.org/".into(),
+            token: "never-in-workspace".into(),
+            ..Default::default()
+        };
+        let file = CloudFile {
+            server: "https://sync.example.org".into(),
+            vault: cfg.vault.clone(),
+            path: "资料/笔记.md".into(),
+        };
+        assert!(file.matches(&cfg));
+        cfg.vault = "other".into();
+        assert!(!file.matches(&cfg));
+        cfg.vault.clone_from(&file.vault);
+        cfg.server = "https://other.example.org".into();
+        assert!(!file.matches(&cfg));
+        let id = state.next_id;
+        state.pin_cloud(file.clone()).unwrap();
+        assert!(state.pin_cloud(file.clone()).is_err());
+        let json = serde_json::to_string(&state).unwrap();
+        assert!(!json.contains(&cfg.token));
+        let mut restored = Workspace::from_bytes(json.as_bytes()).unwrap();
+        assert!(matches!(&restored.root.find(id).unwrap().kind, Kind::Cloud(c) if c == &file));
+        assert!(restored.root.real_paths().is_empty());
+        assert!(restored.root.remove(id));
+        assert!(restored.root.find(id).is_none());
+        assert!(
+            state
+                .pin_cloud(CloudFile {
+                    path: "../escape".into(),
+                    ..file
+                })
+                .is_err()
+        );
+    }
 
     #[test]
     fn empty_workspaces_are_independent_and_persist() {

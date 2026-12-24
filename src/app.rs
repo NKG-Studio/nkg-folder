@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const ROW_HEIGHT: f32 = 24.0;
+pub(crate) const ROW_HEIGHT: f32 = 24.0;
 type TargetGuards = Vec<(PathBuf, files::FileIdentity)>;
 
 #[derive(Clone)]
@@ -41,7 +41,7 @@ pub(crate) struct SelectionInfo {
 }
 
 #[derive(Clone, Copy)]
-enum Icon {
+pub(crate) enum Icon {
     OpenFolder,
     NewPane,
     Sort,
@@ -63,6 +63,7 @@ enum Icon {
     Restore,
     Code,
     Settings,
+    Gear,
     Image,
     Archive,
     Asset,
@@ -264,6 +265,15 @@ fn paint_icon(painter: &egui::Painter, center: egui::Pos2, icon: Icon, color: Co
                 stroke,
             );
         }
+        Icon::Gear => {
+            painter.text(
+                center,
+                egui::Align2::CENTER_CENTER,
+                egui_phosphor::regular::GEAR,
+                egui::FontId::proportional(18.0),
+                color,
+            );
+        }
         Icon::Settings => {
             for (y, x) in [(-4.0, -2.0), (0.0, 3.0), (4.0, -3.0)] {
                 painter.line_segment(
@@ -396,7 +406,22 @@ fn icon_button(ui: &mut egui::Ui, label: &str, icon: Icon, color: Color32) -> eg
     response
 }
 
-fn tool_button(ui: &mut egui::Ui, icon: Icon, label: &str, size: [f32; 2]) -> egui::Response {
+pub(crate) fn pane_tools(ui: &mut egui::Ui) -> [f32; 2] {
+    let width = ((ui.available_width() - 100.0) / 7.0).clamp(20.0, 28.0);
+    let size = [width, 28.0];
+    let spacing = ui.spacing_mut();
+    spacing.interact_size = size.into();
+    spacing.button_padding = Vec2::new(4.0, 4.0);
+    spacing.item_spacing.x = 3.0;
+    size
+}
+
+pub(crate) fn tool_button(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    label: &str,
+    size: [f32; 2],
+) -> egui::Response {
     let primary = matches!(icon, Icon::OpenFolder);
     let button = if primary {
         theme::primary(ui, "")
@@ -416,6 +441,44 @@ fn tool_button(ui: &mut egui::Ui, icon: Icon, label: &str, size: [f32; 2]) -> eg
     };
     paint_icon(ui.painter(), response.rect.center(), icon, color);
     response.on_hover_text(label)
+}
+
+pub(crate) fn sort_button(ui: &mut egui::Ui, sort: &mut SortOrder, size: [f32; 2]) -> bool {
+    let previous = *sort;
+    ui.scope(|ui| {
+        let button = tool_button(ui, Icon::Sort, &format!("排序：{}", sort.label()), size);
+        egui::Popup::menu(&button).show(|ui| {
+            for order in [SortOrder::Type, SortOrder::Name, SortOrder::Modified] {
+                if ui.selectable_value(sort, order, order.label()).clicked() {
+                    ui.close();
+                }
+            }
+        });
+    });
+    previous != *sort
+}
+
+pub(crate) fn search_field(ui: &mut egui::Ui, text: &mut String, focus: bool) -> egui::Response {
+    let response = ui.add(
+        egui::TextEdit::singleline(text)
+            .hint_text("搜索名称…（含子目录）")
+            .margin(egui::Margin::symmetric(6, 5))
+            .desired_width(f32::INFINITY),
+    );
+    if focus {
+        response.request_focus();
+    }
+    response
+}
+
+pub(crate) fn address_field(ui: &mut egui::Ui, text: &mut String) -> egui::Response {
+    ui.add_sized(
+        [ui.available_width(), 28.0],
+        egui::TextEdit::singleline(text)
+            .margin(egui::Margin::symmetric(6, 4))
+            .desired_width(ui.available_width())
+            .hint_text("目录路径 · Enter"),
+    )
 }
 
 enum Action {
@@ -476,6 +539,8 @@ struct EditDialog {
 }
 
 pub struct FolderApp {
+    sync: Option<crate::sync::App>,
+    show_sync: bool,
     frost: Option<crate::frost::Frost>,
     app_icon: egui::TextureHandle,
     workspace: Workspace,
@@ -513,7 +578,7 @@ pub struct FolderApp {
 }
 
 impl FolderApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, base: PathBuf) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, base: PathBuf, options: crate::Options) -> Self {
         configure(&cc.egui_ctx);
         #[cfg(windows)]
         let native_window = {
@@ -551,18 +616,29 @@ impl FolderApp {
         });
         let workspace = loaded.unwrap_or_default();
         workspace.theme.apply(&cc.egui_ctx);
-        let error = lock_error.or(load_error);
+        let mut error = lock_error.or(load_error);
+        #[cfg(windows)]
+        if !crate::clipboard::install_file_paste(native_window) {
+            error.get_or_insert_with(|| "文件粘贴快捷键不可用，请使用右键菜单".into());
+        }
         let (tx, rx) = mpsc::channel();
         let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/app-icon.png"))
             .expect("embedded application icon");
-        let mut global_search = crate::global_search::GlobalSearch::default();
-        global_search.warm(
-            error
-                .is_none()
-                .then(|| config.with_file_name(crate::global_search::CACHE_NAME)),
-            &cc.egui_ctx,
-        );
+        // Only the workspace owner can run the scheduler and publish a tray icon.
+        let sync = if lock.is_some() {
+            match crate::sync::App::new(&cc.egui_ctx, &icon, options.config, options.background) {
+                Ok(app) => Some(app),
+                Err(e) => {
+                    error = Some(format!("云同步初始化失败：{e:#}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Self {
+            show_sync: (options.sync || options.background) && sync.is_some(),
+            sync,
             frost: cc.gl.as_deref().and_then(crate::frost::Frost::new),
             app_icon: cc.egui_ctx.load_texture(
                 "app-icon",
@@ -575,7 +651,7 @@ impl FolderApp {
             workspace,
             cache: DirectoryCache::new(cc.egui_ctx.clone()),
             searches: HashMap::new(),
-            global_search,
+            global_search: Default::default(),
             disk_usage: Default::default(),
             actions: vec![],
             tx,
@@ -929,7 +1005,26 @@ impl FolderApp {
                 Action::OpenWorkspaceFolder(location) => {
                     self.active = self.workspace.open_workspace_folder(location);
                 }
-                Action::Choose(id) => self.chooser = Some(id),
+                Action::Choose(id) => {
+                    if let Some(Node {
+                        kind: Kind::Cloud(file),
+                        ..
+                    }) = self.workspace.root.find(id)
+                    {
+                        let opened = self
+                            .sync
+                            .as_mut()
+                            .ok_or_else(|| "云同步不可用，请在主窗口打开引用".to_owned())
+                            .and_then(|sync| sync.open_reference(file));
+                        match opened {
+                            Ok(()) => self.show_sync = true,
+                            Err(message) => self.message(Err(message)),
+                        }
+                        ctx.request_repaint();
+                    } else {
+                        self.chooser = Some(id);
+                    }
+                }
                 Action::SystemMenu(paths) => {
                     if self.system_menu_open {
                         continue;
@@ -951,16 +1046,7 @@ impl FolderApp {
                         ctx.request_repaint();
                     });
                 }
-                Action::Open(path) => {
-                    let tx = self.tx.clone();
-                    let ctx = ctx.clone();
-                    thread::spawn(move || {
-                        let result = crate::shell_menu::open_path(&path)
-                            .map_err(|e| format!("无法打开 {}：{e}", display_path(&path)));
-                        let _ = tx.send(Event::Opened(result));
-                        ctx.request_repaint();
-                    });
-                }
+                Action::Open(path) => self.open_path(ctx, path),
                 Action::Import(id, paths) => {
                     if paths.is_empty() {
                         continue;
@@ -1188,6 +1274,68 @@ impl FolderApp {
         }
     }
 
+    fn request_close(&mut self, ctx: &egui::Context, exit: bool) {
+        if self.busy {
+            self.status = "文件操作进行中，请完成后关闭窗口。".into();
+            return;
+        }
+        self.persist();
+        if self.save_error.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            return;
+        }
+        self.global_search.close();
+        self.disk_usage.close();
+        match &mut self.sync {
+            Some(sync) if !exit && sync.can_hide() => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
+            Some(sync) => sync.stop(),
+            None => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        }
+    }
+
+    fn open_path(&self, ctx: &egui::Context, path: PathBuf) {
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = crate::shell_menu::open_path(&path)
+                .map_err(|e| format!("无法打开 {}：{e}", display_path(&path)));
+            let _ = tx.send(Event::Opened(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn sync_panel(&mut self, ui: &mut egui::Ui) {
+        let Some(sync) = &mut self.sync else { return };
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(6, 0)))
+            .show(ui, |ui| sync.draw(ui));
+        if let Some(path) = sync.open_request.take() {
+            self.open_path(ui.ctx(), path);
+            return;
+        }
+        if let Some(file) = sync.take_pin() {
+            if !self.writable {
+                self.message(Err("工作区只读，未添加云端引用".into()));
+                return;
+            }
+            match self.workspace.pin_cloud(file) {
+                Ok(()) => {
+                    self.sidebar_filter.clear();
+                    self.sidebar_open.insert(0);
+                    self.active = self.workspace.open_workspace_folder(Location::Virtual(0));
+                    self.revision += 1;
+                    self.show_sync = false;
+                    self.persist();
+                    self.message(Ok("已添加云端引用，双击可预览；移除引用不删除原件".into()));
+                }
+                Err(err) => self.message(Err(err)),
+            }
+            ui.ctx().request_repaint();
+        }
+    }
+
     fn persist(&mut self) {
         if !self.writable {
             return;
@@ -1332,6 +1480,12 @@ impl FolderApp {
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.label(format!("将 {} 个真实文件 / 文件夹{}？", paths.len(), title));
+                    if let Some(root) = self.sync.as_ref().and_then(crate::sync::App::root)
+                        && paths.iter().any(|p| p.starts_with(root) || root.starts_with(p))
+                    {
+                        ui.colored_label(ui.visuals().warn_fg_color,
+                            "涉及同步目录，删除可能传播到云端和其他设备。仅腾空间请使用「云同步 → 文件管理 → 仅删除本地副本」。");
+                    }
                     if permanent {
                         ui.colored_label(
                             ui.visuals().error_fg_color,
@@ -1458,7 +1612,9 @@ impl FolderApp {
                         "3. 双击虚拟文件，选择打开哪个版本或进入其所在目录。",
                         "4. 拖动面板标签到边缘可停靠分屏；面板右上角也可继续拆分。",
                         "5. 点击箭头展开目录；双击目录进入。只加载已展开目录。",
-                        "顶栏柱状图查看磁盘占用。单击目录展开，双击文件在面板中定位。",
+                        "工作区左上角依次是打开目录、新增面板、全电脑搜索和磁盘占用分析。",
+                        "全电脑搜索输入名称后按 Enter 启动索引；磁盘占用分析选定磁盘或目录后扫描。",
+                        "关闭工具或收进托盘会停止扫描，不影响云同步。",
                         "Ctrl+C / X / V：与 Windows 资源管理器互通的文件复制 / 剪切 / 粘贴",
                         "Ctrl+A：选中当前列表 · Ctrl/Shift+点击：多选",
                         "Enter：打开 · Alt+← / →：前进后退 · Backspace：上级",
@@ -1489,8 +1645,35 @@ impl FolderApp {
 }
 
 impl eframe::App for FolderApp {
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        // eframe also calls logic on repaint requests while hidden in the tray.
+        self.poll();
+        if self.sync.as_mut().is_some_and(|sync| sync.poll(ctx)) {
+            self.refresh();
+        }
+        if self.sync.as_mut().is_some_and(crate::sync::App::take_exit) {
+            self.request_close(ctx, true);
+        }
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.sync.as_ref().is_some_and(|s| s.stopped)
+            && (self.busy || self.sync.is_some() || self.save_error.is_some())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.request_close(ctx, false);
+        }
+    }
+
     #[cfg(windows)]
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if crate::clipboard::take_file_paste() && !ctx.egui_wants_keyboard_input() {
+            input.events.push(egui::Event::Key {
+                key: egui::Key::V,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+            });
+        }
         if std::mem::take(&mut self.release_native_drag) {
             input.events.push(egui::Event::PointerButton {
                 pos: ctx.pointer_latest_pos().unwrap_or_default(),
@@ -1521,17 +1704,12 @@ impl eframe::App for FolderApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.poll();
         ctx.data_mut(|d| d.remove::<String>(Id::new("disk-drop-hint")));
         if ctx.data(|d| d.get_temp::<crate::theme::Theme>(Id::new("applied-theme")))
             != Some(self.workspace.theme)
         {
             self.workspace.theme.apply(&ctx);
             ctx.data_mut(|d| d.insert_temp(Id::new("applied-theme"), self.workspace.theme));
-        }
-        if self.busy && ctx.input(|i| i.viewport().close_requested()) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.status = "文件操作进行中，请完成后关闭窗口。".into();
         }
         self.workspace.theme.background(ui);
         egui::Panel::top("top")
@@ -1544,43 +1722,39 @@ impl eframe::App for FolderApp {
             )
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.image((self.app_icon.id(), Vec2::splat(23.0)));
-                    let title = ui.add(
-                        egui::Label::new(RichText::new("NKG Virtual Folder").size(15.0).strong())
+                    let logo = ui.add(
+                        egui::Image::new((self.app_icon.id(), Vec2::splat(23.0)))
                             .sense(Sense::click_and_drag()),
                     );
-                    drag_title_bar(&title);
-                    ui.add_space(6.0);
-                    if tool_button(ui, Icon::OpenFolder, "打开目录", [28.0; 2]).clicked() {
-                        self.actions.push(Action::PickDirectory);
-                    }
-                    if tool_button(ui, Icon::NewPane, "新增工作区面板", [28.0; 2]).clicked()
-                    {
-                        self.actions.push(Action::NewEmptyWorkspace);
-                    }
-                    if tool_button(ui, Icon::Search, "全电脑搜索", [28.0; 2]).clicked() {
-                        let cache = self
-                            .writable
-                            .then(|| self.config.with_file_name(crate::global_search::CACHE_NAME));
-                        self.global_search.open(cache, &ctx);
-                    }
-                    if tool_button(ui, Icon::DiskUsage, "磁盘占用分析", [28.0; 2]).clicked() {
-                        self.disk_usage.open(&ctx);
-                    }
+                    drag_title_bar(&logo);
+                    ui.add_space(4.0);
+                    let workspace = format!("{} 工作区", egui_phosphor::regular::SQUARES_FOUR);
+                    ui.selectable_value(&mut self.show_sync, false, workspace);
+                    let available = self.sync.is_some()
+                        && self.edit.is_none()
+                        && self.delete.is_none()
+                        && self.chooser.is_none()
+                        && !self.disk_usage.open
+                        && !self.global_search.open
+                        && !self.help;
+                    let label = format!("{} 云同步", egui_phosphor::regular::CLOUD);
+                    ui.add_enabled_ui(available, |ui| {
+                        ui.selectable_value(&mut self.show_sync, true, label);
+                    })
+                    .response
+                    .on_disabled_hover_text("关闭弹窗或在持有工作区的主窗口中使用云同步");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 3.0;
                         let hover = ui.visuals().widgets.hovered.weak_bg_fill;
                         ui.visuals_mut().widgets.hovered.weak_bg_fill =
                             Color32::from_rgb(196, 43, 28);
-                        if tool_button(ui, Icon::Close, "关闭", [34.0, 28.0]).clicked() {
-                            if self.busy {
-                                self.status = "文件操作进行中，请完成后关闭窗口。".into();
-                            } else {
-                                self.persist();
-                                if self.save_error.is_none() {
-                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                                }
-                            }
+                        let close = if self.sync.as_ref().is_some_and(crate::sync::App::can_hide) {
+                            "关闭到托盘"
+                        } else {
+                            "关闭"
+                        };
+                        if tool_button(ui, Icon::Close, close, [34.0, 28.0]).clicked() {
+                            self.request_close(&ctx, false);
                         }
                         ui.visuals_mut().widgets.hovered.weak_bg_fill = hover;
                         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
@@ -1601,29 +1775,8 @@ impl eframe::App for FolderApp {
                         if tool_button(ui, Icon::Minimize, "最小化", [34.0, 28.0]).clicked() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                         }
-                        if ui
-                            .add(egui::Button::new("帮助  ?").frame_when_inactive(false))
-                            .clicked()
-                        {
-                            self.help = true;
-                        }
-                        ui.add_space(8.0);
-                        let previous = self.workspace.theme;
-                        egui::ComboBox::from_id_salt("theme")
-                            .selected_text(self.workspace.theme.name())
-                            .width(145.0)
-                            .show_ui(ui, |ui| {
-                                for theme in crate::theme::Theme::ALL {
-                                    ui.selectable_value(
-                                        &mut self.workspace.theme,
-                                        theme,
-                                        theme.name(),
-                                    );
-                                }
-                            });
-                        if previous != self.workspace.theme {
-                            self.workspace.theme.apply(&ctx);
-                        }
+                        ui.add_space(6.0);
+                        self.settings_menu(ui);
                         let drag =
                             ui.allocate_response(ui.available_size(), Sense::click_and_drag());
                         drag_title_bar(&drag);
@@ -1636,38 +1789,133 @@ impl eframe::App for FolderApp {
                 ui.label(format!("配置：{}", display_path(&self.config)));
             });
         }
-        egui::Panel::bottom("status")
-            .exact_size(34.0)
-            .show_separator_line(false)
-            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 3)))
-            .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    if self.busy {
-                        ui.spinner();
-                    }
-                    ui.add(
-                        egui::Label::new(RichText::new(&self.status).size(12.0).color(
-                            if self.error {
-                                ui.visuals().error_fg_color
-                            } else {
-                                ui.visuals().weak_text_color()
-                            },
-                        ))
-                        .truncate(),
-                    )
-                    .on_hover_text(&self.status);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(format!(
-                            "{} 面板",
-                            self.workspace.dock.iter_all_tabs().count()
-                        ));
-                        ui.weak(crate::backend::status());
-                        if !self.writable {
-                            ui.colored_label(ui.visuals().warn_fg_color, "配置只读");
+        if !self.show_sync || self.busy || self.error || !self.writable {
+            egui::Panel::bottom("status")
+                .exact_size(34.0)
+                .show_separator_line(false)
+                .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 3)))
+                .show(ui, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        if self.busy {
+                            ui.spinner();
                         }
+                        let message_width = (ui.available_width() - 320.0).max(80.0);
+                        ui.add_sized(
+                            [message_width, ui.available_height()],
+                            egui::Label::new(RichText::new(&self.status).size(12.0).color(
+                                if self.error {
+                                    ui.visuals().error_fg_color
+                                } else {
+                                    ui.visuals().weak_text_color()
+                                },
+                            ))
+                            .truncate(),
+                        )
+                        .on_hover_text(&self.status);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(format!(
+                                "{} 面板",
+                                self.workspace.dock.iter_all_tabs().count()
+                            ));
+                            ui.weak(crate::backend::status());
+                            if !self.show_sync
+                                && let Some(sync) = &self.sync
+                            {
+                                ui.separator();
+                                if ui
+                                    .small_button(sync.status())
+                                    .on_hover_text("查看云同步")
+                                    .clicked()
+                                    && self.edit.is_none()
+                                    && self.delete.is_none()
+                                    && self.chooser.is_none()
+                                    && !self.disk_usage.open
+                                    && !self.global_search.open
+                                    && !self.help
+                                {
+                                    self.show_sync = true;
+                                }
+                            }
+                            if !self.writable {
+                                ui.colored_label(ui.visuals().warn_fg_color, "配置只读");
+                            }
+                        });
                     });
                 });
-            });
+        }
+        if self.show_sync {
+            self.sync_panel(ui);
+        } else {
+            self.workspace_ui(ui);
+        }
+        if self.last_save.elapsed() > Duration::from_secs(2) {
+            self.persist();
+        }
+        ctx.request_repaint_after(Duration::from_secs(2));
+        resize_window_edges(ui);
+        if self.workspace.theme == theme::Theme::Resa
+            && let Some(frost) = &self.frost
+        {
+            frost.composite(&ctx);
+        }
+    }
+
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let (Some(frost), Some(gl)) = (self.frost.take(), gl) {
+            frost.destroy(gl);
+        }
+        self.persist();
+    }
+}
+
+impl FolderApp {
+    fn settings_menu(&mut self, ui: &mut egui::Ui) {
+        let button = tool_button(ui, Icon::Gear, "设置", [34.0, 28.0]);
+        egui::Popup::menu(&button).show(|ui| {
+            ui.set_min_width(168.0);
+            ui.weak("界面主题");
+            for theme in theme::Theme::ALL {
+                if ui
+                    .selectable_value(&mut self.workspace.theme, theme, theme.name())
+                    .clicked()
+                {
+                    ui.close();
+                }
+            }
+            ui.separator();
+            if ui.button("使用帮助").clicked() {
+                self.show_sync = false;
+                self.help = true;
+                ui.close();
+            }
+        });
+    }
+
+    fn workspace_tools(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 3.0 * ui.spacing().item_spacing.x) / 4.0;
+            let size = [width.min(48.0), 28.0];
+            if tool_button(ui, Icon::OpenFolder, "打开目录", size).clicked() {
+                self.actions.push(Action::PickDirectory);
+            }
+            if tool_button(ui, Icon::NewPane, "新增工作区面板", size).clicked() {
+                self.actions.push(Action::NewEmptyWorkspace);
+            }
+            if tool_button(ui, Icon::Search, "全电脑搜索", size).clicked() {
+                let cache = self
+                    .writable
+                    .then(|| self.config.with_file_name(crate::global_search::CACHE_NAME));
+                self.global_search.open(cache);
+            }
+            if tool_button(ui, Icon::DiskUsage, "磁盘占用分析", size).clicked() {
+                self.disk_usage.open(ui.ctx());
+            }
+        });
+        ui.separator();
+    }
+
+    fn workspace_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         egui::Panel::left("library")
             .frame(theme::glass(ui).inner_margin(6).outer_margin(egui::Margin {
                 left: 5,
@@ -1678,6 +1926,7 @@ impl eframe::App for FolderApp {
             .min_size(184.0)
             .resizable(true)
             .show(ui, |ui| {
+                self.workspace_tools(ui);
                 ui.strong("虚拟工作区");
                 let sidebar_height = (ui.available_height() - 12.0).max(1.0);
                 let split_id = Id::new("sidebar-split-ratio");
@@ -1927,26 +2176,6 @@ impl eframe::App for FolderApp {
                 }
             }
         }
-        let closing = ctx.input(|i| i.viewport().close_requested());
-        if closing || self.last_save.elapsed() > Duration::from_secs(2) {
-            self.persist();
-        }
-        if closing && self.save_error.is_some() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        }
-        ctx.request_repaint_after(Duration::from_secs(2));
-        resize_window_edges(ui);
-        if self.workspace.theme == theme::Theme::Resa
-            && let Some(frost) = &self.frost
-        {
-            frost.composite(&ctx);
-        }
-    }
-    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
-        if let (Some(frost), Some(gl)) = (self.frost.take(), gl) {
-            frost.destroy(gl);
-        }
-        self.persist();
     }
 }
 
@@ -2032,6 +2261,7 @@ fn configure(ctx: &egui::Context) {
             .or_default()
             .insert(0, "segoe".into());
     }
+    egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
     ctx.set_fonts(fonts);
 }
 
@@ -2338,7 +2568,7 @@ fn library_node(
             | Kind::Link {
                 directory: true, ..
             } => (Icon::Folder, ui.visuals().text_color()),
-            Kind::File(_) => (Icon::VirtualFile, ui.visuals().hyperlink_color),
+            Kind::File(_) | Kind::Cloud(_) => (Icon::VirtualFile, ui.visuals().hyperlink_color),
             _ => (Icon::File, ui.visuals().weak_text_color()),
         };
         paint_icon(&painter, egui::pos2(x + 24.0, y), icon, color);
@@ -2355,7 +2585,7 @@ fn library_node(
                 .is_some_and(|p| folder && arrow_rect.contains(p))
         {
             actions.push(match &node.kind {
-                Kind::File(_) => Action::Choose(node.id),
+                Kind::File(_) | Kind::Cloud(_) => Action::Choose(node.id),
                 Kind::Link {
                     path,
                     directory: false,
@@ -2370,7 +2600,7 @@ fn library_node(
         if node.id != 0 {
             response.dnd_set_drag_payload(VirtualDrag(node.id));
         }
-        if !matches!(node.kind, Kind::Link { .. }) {
+        if matches!(node.kind, Kind::File(_) | Kind::Folder(_)) {
             accept_drop(&response, node.id, actions);
         }
         virtual_menu(&response, node, actions, || node.real_paths());
@@ -2391,7 +2621,18 @@ fn virtual_menu(
     paths: impl FnOnce() -> Vec<PathBuf>,
 ) {
     response.context_menu(|ui| {
-        copy_paths_menu(ui, &paths());
+        if let Kind::Cloud(file) = &node.kind {
+            if ui.button("预览云端文件").clicked() {
+                actions.push(Action::Choose(node.id));
+                ui.close();
+            }
+            if ui.button("复制云端相对路径").clicked() {
+                ui.ctx().copy_text(file.path.clone());
+                ui.close();
+            }
+        } else {
+            copy_paths_menu(ui, &paths());
+        }
         if let Kind::Link { path, .. } = &node.kind
             && ui.button("Windows 系统右键菜单…").clicked()
         {
@@ -2416,7 +2657,9 @@ fn virtual_menu(
                 ui.close();
             }
         }
-        if !matches!(node.kind, Kind::Link { .. }) && ui.button("添加真实文件…").clicked() {
+        if matches!(node.kind, Kind::File(_) | Kind::Folder(_))
+            && ui.button("添加真实文件…").clicked()
+        {
             actions.push(Action::PickImport(node.id, false));
             ui.close();
         }
@@ -2519,11 +2762,7 @@ impl TabViewer for Viewer<'_> {
             *self.active = pane.id;
         }
         ui.horizontal(|ui| {
-            let tool_width = ((ui.available_width() - 100.0) / 7.0).clamp(20.0, 28.0);
-            let tool_size = [tool_width, 28.0];
-            ui.spacing_mut().interact_size = tool_size.into();
-            ui.spacing_mut().button_padding = Vec2::new(4.0, 4.0);
-            ui.spacing_mut().item_spacing.x = 3.0;
+            let tool_size = pane_tools(ui);
             if ui
                 .add_enabled_ui(!pane.history.is_empty(), |ui| {
                     tool_button(ui, Icon::Back, "后退 Alt+←", tool_size)
@@ -2558,26 +2797,7 @@ impl TabViewer for Viewer<'_> {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let previous = pane.sort;
-                ui.push_id(("pane-sort", pane.id), |ui| {
-                    let button = tool_button(
-                        ui,
-                        Icon::Sort,
-                        &format!("排序：{}", pane.sort.label()),
-                        tool_size,
-                    );
-                    egui::Popup::menu(&button).show(|ui| {
-                        for order in [SortOrder::Type, SortOrder::Name, SortOrder::Modified] {
-                            if ui
-                                .selectable_value(&mut pane.sort, order, order.label())
-                                .clicked()
-                            {
-                                ui.close();
-                            }
-                        }
-                    });
-                });
-                if previous != pane.sort {
+                if sort_button(ui, &mut pane.sort, tool_size) {
                     pane.row_stamp.clear();
                     pane.anchor = None;
                     pane.marquee = None;
@@ -2606,13 +2826,7 @@ impl TabViewer for Viewer<'_> {
                     |ui| match &pane.location {
                         Location::Empty => {}
                         Location::Disk(_) => {
-                            let address = ui.add_sized(
-                                [ui.available_width(), 28.0],
-                                egui::TextEdit::singleline(&mut pane.address)
-                                    .margin(egui::Margin::symmetric(6, 4))
-                                    .desired_width(ui.available_width())
-                                    .hint_text("目录路径 · Enter"),
-                            );
+                            let address = address_field(ui, &mut pane.address);
                             if address.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
                             {
                                 text_submitted = true;
@@ -2644,15 +2858,7 @@ impl TabViewer for Viewer<'_> {
         });
         let mut enter = false;
         if pane.search_visible {
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut pane.filter)
-                    .hint_text("搜索名称…（含子目录）")
-                    .margin(egui::Margin::symmetric(6, 5))
-                    .desired_width(f32::INFINITY),
-            );
-            if focus_search {
-                response.request_focus();
-            }
+            let response = search_field(ui, &mut pane.filter, focus_search);
             if response.changed() {
                 pane.search_deadline = Some(Instant::now() + Duration::from_millis(300));
                 ui.ctx().request_repaint_after(Duration::from_millis(300));
@@ -2791,12 +2997,19 @@ impl TabViewer for Viewer<'_> {
         let mut list = scroll.show_rows(ui, ROW_HEIGHT, pane.rows.len(), |ui, range| {
             for index in range {
                 let row = pane.rows[index].clone();
-                let response = draw_row(
+                let response = tree_row(
                     ui,
-                    &row,
+                    TreeRow {
+                        name: &row.name,
+                        directory: row.directory,
+                        depth: row.depth,
+                        virtual_file: row.virtual_file,
+                    },
                     pane.selected.contains(&row.key),
                     pane.expanded.contains(&row.key),
-                );
+                    0.0,
+                )
+                .on_hover_text(&row.detail);
                 if response.clicked() {
                     let modifiers = ui.input(|i| i.modifiers);
                     if row.directory
@@ -2851,7 +3064,7 @@ impl TabViewer for Viewer<'_> {
                             }
                         });
                         response.dnd_set_drag_payload(VirtualDrag(node.id));
-                        if !matches!(node.kind, Kind::Link { .. }) {
+                        if matches!(node.kind, Kind::File(_) | Kind::Folder(_)) {
                             accept_drop(&response, id, self.actions);
                         }
                     }
@@ -2969,6 +3182,7 @@ fn explorer_directories(location: &Location, root: &Node) -> Vec<PathBuf> {
                     paths.push(parent.into());
                 }
             }
+            Kind::Cloud(_) => {}
             Kind::File(files) => paths.extend(
                 files
                     .iter()
@@ -3073,6 +3287,11 @@ fn collect_rows(
                     let key = format!("v:{}", node.id);
                     let (directory, virtual_file, detail) = match &node.kind {
                         Kind::Folder(c) => (true, false, format!("虚拟文件夹 · {} 项", c.len())),
+                        Kind::Cloud(file) => (
+                            false,
+                            true,
+                            format!("云端引用 · {} · {}", file.vault, file.path),
+                        ),
                         Kind::File(p) => (
                             false,
                             true,
@@ -3277,28 +3496,42 @@ fn selection_footer(ui: &mut egui::Ui, pane: &mut Pane, root: &Node, revision: (
     .on_hover_text(text);
 }
 
-fn draw_row(ui: &mut egui::Ui, row: &Row, selected: bool, expanded: bool) -> egui::Response {
+pub(crate) struct TreeRow<'a> {
+    pub name: &'a str,
+    pub directory: bool,
+    pub depth: usize,
+    pub virtual_file: bool,
+}
+
+pub(crate) fn tree_row(
+    ui: &mut egui::Ui,
+    row: TreeRow<'_>,
+    selected: bool,
+    expanded: bool,
+    tail: f32,
+) -> egui::Response {
     let (rect, allocation) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_HEIGHT), Sense::hover());
-    let name_width = ui
-        .painter()
-        .layout_no_wrap(
-            row.name.clone(),
-            egui::FontId::proportional(14.0),
-            Color32::WHITE,
-        )
-        .size()
-        .x;
+    let x = rect.left() + 5.0 + row.depth as f32 * 16.0;
+    let y = rect.center().y;
+    let text_x = x + 39.0;
+    let text_color = ui.visuals().text_color();
+    let name = ui.painter().layout_no_wrap(
+        row.name.to_owned(),
+        egui::FontId::proportional(14.0),
+        text_color,
+    );
     let mut hit = rect;
-    hit.max.x =
-        (rect.left() + row.depth as f32 * 16.0 + 44.0 + name_width + 12.0).min(rect.right());
+    if tail == 0.0 {
+        hit.max.x = (text_x + name.size().x + 12.0).min(rect.right());
+    }
     let response = ui.interact(hit, allocation.id.with("item"), Sense::click_and_drag());
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::SelectableLabel,
             ui.is_enabled(),
             selected,
-            &row.name,
+            row.name,
         )
     });
     let painter = ui.painter_at(rect);
@@ -3313,8 +3546,9 @@ fn draw_row(ui: &mut egui::Ui, row: &Row, selected: bool, expanded: bool) -> egu
             },
         );
     }
-    let x = rect.left() + 5.0 + row.depth as f32 * 16.0;
-    let y = rect.center().y;
+    let mut content = rect;
+    content.max.x = (rect.right() - tail).max(rect.left());
+    let painter = painter.with_clip_rect(content);
     if row.directory {
         paint_chevron(&painter, egui::pos2(x + 5.0, y), expanded);
     }
@@ -3324,7 +3558,7 @@ fn draw_row(ui: &mut egui::Ui, row: &Row, selected: bool, expanded: bool) -> egu
     } else if row.virtual_file {
         Icon::VirtualFile
     } else {
-        match Path::new(&row.name)
+        match Path::new(row.name)
             .extension()
             .and_then(|s| s.to_str())
             .unwrap_or("")
@@ -3333,7 +3567,7 @@ fn draw_row(ui: &mut egui::Ui, row: &Row, selected: bool, expanded: bool) -> egu
         {
             "rs" | "cs" | "cpp" | "h" | "lua" | "py" | "js" | "ts" => Icon::Code,
             "json" | "xml" | "yaml" | "toml" | "ini" => Icon::Settings,
-            "png" | "jpg" | "dds" | "tga" => Icon::Image,
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "dds" | "tga" => Icon::Image,
             "prefab" | "unity" | "asset" => Icon::Asset,
             "zip" | "7z" | "rar" => Icon::Archive,
             _ => Icon::File,
@@ -3345,14 +3579,9 @@ fn draw_row(ui: &mut egui::Ui, row: &Row, selected: bool, expanded: bool) -> egu
         ui.visuals().hyperlink_color
     };
     paint_icon(&painter, icon.center(), file_icon, color);
-    painter.text(
-        egui::pos2(x + 39.0, y),
-        egui::Align2::LEFT_CENTER,
-        &row.name,
-        egui::FontId::proportional(14.0),
-        ui.visuals().text_color(),
-    );
-    response.on_hover_text(&row.detail)
+    let pos = egui::Align2::LEFT_CENTER.anchor_size(egui::pos2(text_x, y), name.size());
+    painter.galley(pos.min, name, text_color);
+    response
 }
 
 fn toggle(pane: &mut Pane, key: &str) {
@@ -4112,6 +4341,8 @@ mod tests {
         };
         workspace.dock.iter_all_tabs_mut().next().unwrap().1.filter = "match".into();
         let mut app = FolderApp {
+            sync: None,
+            show_sync: false,
             frost: None,
             app_icon: ctx.load_texture(
                 "test",
