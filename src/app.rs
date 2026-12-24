@@ -656,9 +656,7 @@ impl FolderApp {
             actions: vec![],
             tx,
             rx,
-            status: error
-                .clone()
-                .unwrap_or_else(|| "就绪 · 将真实文件拖入虚拟节点，即可跨项目组织".into()),
+            status: error.clone().unwrap_or_default(),
             error: error.is_some(),
             active: 1,
             sidebar_open: HashSet::from([0]),
@@ -940,6 +938,7 @@ impl FolderApp {
             }
         };
         self.busy = true;
+        self.error = false;
         self.status = "正在处理文件…".into();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
@@ -1789,57 +1788,34 @@ impl eframe::App for FolderApp {
                 ui.label(format!("配置：{}", display_path(&self.config)));
             });
         }
-        if !self.show_sync || self.busy || self.error || !self.writable {
-            egui::Panel::bottom("status")
-                .exact_size(34.0)
-                .show_separator_line(false)
-                .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 3)))
+        if self.busy || self.error || !self.writable {
+            egui::Panel::top("workspace-notice")
+                .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(12, 4)))
                 .show(ui, |ui| {
-                    ui.horizontal_centered(|ui| {
+                    ui.horizontal(|ui| {
+                        if !self.writable {
+                            ui.colored_label(ui.visuals().warn_fg_color, "配置只读");
+                        }
                         if self.busy {
                             ui.spinner();
                         }
-                        let message_width = (ui.available_width() - 320.0).max(80.0);
-                        ui.add_sized(
-                            [message_width, ui.available_height()],
-                            egui::Label::new(RichText::new(&self.status).size(12.0).color(
-                                if self.error {
-                                    ui.visuals().error_fg_color
-                                } else {
-                                    ui.visuals().weak_text_color()
-                                },
-                            ))
-                            .truncate(),
-                        )
-                        .on_hover_text(&self.status);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(format!(
-                                "{} 面板",
-                                self.workspace.dock.iter_all_tabs().count()
-                            ));
-                            ui.weak(crate::backend::status());
-                            if !self.show_sync
-                                && let Some(sync) = &self.sync
+                        if self.error || self.busy {
+                            let color = if self.error {
+                                ui.visuals().error_fg_color
+                            } else {
+                                ui.visuals().text_color()
+                            };
+                            if self.error
+                                && tool_button(ui, Icon::Close, "关闭提示", [24.0, 24.0]).clicked()
                             {
-                                ui.separator();
-                                if ui
-                                    .small_button(sync.status())
-                                    .on_hover_text("查看云同步")
-                                    .clicked()
-                                    && self.edit.is_none()
-                                    && self.delete.is_none()
-                                    && self.chooser.is_none()
-                                    && !self.disk_usage.open
-                                    && !self.global_search.open
-                                    && !self.help
-                                {
-                                    self.show_sync = true;
-                                }
+                                self.error = false;
                             }
-                            if !self.writable {
-                                ui.colored_label(ui.visuals().warn_fg_color, "配置只读");
-                            }
-                        });
+                            ui.add(
+                                egui::Label::new(RichText::new(&self.status).color(color))
+                                    .truncate(),
+                            )
+                            .on_hover_text(&self.status);
+                        }
                     });
                 });
         }
@@ -1883,6 +1859,7 @@ impl FolderApp {
                 }
             }
             ui.separator();
+            ui.weak(crate::backend::status());
             if ui.button("使用帮助").clicked() {
                 self.show_sync = false;
                 self.help = true;

@@ -1,7 +1,7 @@
 use anyhow::{Context as _, Result, ensure};
 use egui::Context;
 use nkg_client::{
-    Config, FileStatus, Options, Remote, Report,
+    AutoSync, Config, FileStatus, Options, Remote, Report,
     browser::{self, Edit},
     recycle, sync_with_status,
 };
@@ -112,6 +112,7 @@ impl Worker {
                     path,
                     config: None,
                     watcher: None,
+                    auto: AutoSync::default(),
                     due: None,
                     wake_pending: Arc::default(),
                 };
@@ -138,6 +139,7 @@ struct State {
     path: PathBuf,
     config: Option<Box<Config>>,
     watcher: Option<RecommendedWatcher>,
+    auto: AutoSync,
     due: Option<Instant>,
     wake_pending: Arc<AtomicBool>,
 }
@@ -186,13 +188,27 @@ impl State {
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     self.send(Event::AutoRunning(true));
-                    let result = self.execute(Job::Sync);
+                    let result = self.auto_sync();
                     self.finish(result);
                     self.send(Event::AutoRunning(false));
                 }
             }
         }
         self.send(Event::Stopped);
+    }
+
+    fn auto_sync(&mut self) -> Result<()> {
+        let cfg = self.config.as_deref().context("尚未配置")?;
+        let result = self.auto.sync_with_status(cfg);
+        let interval = Duration::from_secs(cfg.interval_secs);
+        self.due = Some(Instant::now() + self.auto.next_delay(interval));
+        let (data, states) = result?;
+        self.send(Event::Report {
+            preview: false,
+            data,
+            states,
+        });
+        Ok(())
     }
 
     fn configure(&mut self, cfg: Box<Config>) {
@@ -215,6 +231,7 @@ impl State {
 
     fn schedule(&mut self, enabled: bool) {
         self.watcher = None;
+        self.auto = AutoSync::default();
         self.due = enabled.then(Instant::now);
         let mut warning = None;
         if enabled {
@@ -387,7 +404,11 @@ impl State {
                     },
                 );
                 if self.due.is_some() {
-                    self.due = Some(Instant::now() + Duration::from_secs(cfg.interval_secs));
+                    if result.is_ok() {
+                        self.auto = AutoSync::default();
+                    }
+                    let interval = Duration::from_secs(cfg.interval_secs);
+                    self.due = Some(Instant::now() + self.auto.next_delay(interval));
                 }
                 let (data, states) = result?;
                 self.send(Event::Report {
