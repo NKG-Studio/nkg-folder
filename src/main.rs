@@ -7,6 +7,7 @@ mod disk_usage;
 mod drag_drop;
 mod files;
 mod global_search;
+mod instance;
 #[cfg(windows)]
 mod mft;
 mod model;
@@ -70,9 +71,6 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let mut options = Options::parse();
-    if !options.standard && !options.background && !options.sync && options.config.is_none() {
-        backend::initialize();
-    }
     let mut config_directory = match config_directory() {
         Ok(path) => path,
         Err(error) => {
@@ -104,6 +102,25 @@ fn main() -> eframe::Result {
                 .join("profiles")
                 .join(profile.to_hex().as_str());
         }
+    }
+    let _instance =
+        match instance::Instance::acquire(&config_directory, options.background, options.sync) {
+            Ok(Some(owner)) => owner,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                rfd::MessageDialog::new()
+                    .set_title("NKG Virtual Folder — 无法打开工作区")
+                    .set_description(format!(
+                        "{error}\n{}",
+                        model::display_path(&config_directory)
+                    ))
+                    .set_level(rfd::MessageLevel::Error)
+                    .show();
+                return Ok(());
+            }
+        };
+    if !options.standard && !options.background && !options.sync && options.config.is_none() {
+        backend::initialize();
     }
     eframe::run_native(
         "NKG Virtual Folder",

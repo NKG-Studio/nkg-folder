@@ -11,6 +11,12 @@ use nkg_protocol::Entry;
 use std::{collections::VecDeque, path::PathBuf, sync::Arc};
 use worker::{Event, Job, Worker};
 
+pub(crate) fn show_window(ctx: &Context) {
+    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+    ctx.send_viewport_cmd(ViewportCommand::Focus);
+}
+
 impl App {
     pub(crate) fn new(
         ctx: &Context,
@@ -93,6 +99,12 @@ impl App {
         self.files.open_cloud(&file.path);
         self.page = Page::Files;
         Ok(())
+    }
+
+    pub(crate) fn open_window(&mut self, ctx: &Context) {
+        // A foreground launch can arrive before the initial config read finishes.
+        self.background = false;
+        show_window(ctx);
     }
 
     pub(crate) fn can_hide(&self) -> bool {
@@ -379,11 +391,7 @@ impl App {
         }
         while let Some(action) = self.tray.as_ref().and_then(|t| t.actions.try_recv().ok()) {
             match action {
-                Action::Open => {
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(ViewportCommand::Focus);
-                }
+                Action::Open => self.open_window(ctx),
                 Action::Sync if self.can_sync() => self.submit(Job::Sync),
                 Action::Pause if self.auto && self.pending.is_none() => {
                     self.submit(Job::Auto(false))

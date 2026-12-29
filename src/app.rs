@@ -563,7 +563,6 @@ pub struct FolderApp {
     system_menu_open: bool,
     config: PathBuf,
     writable: bool,
-    _lock: Option<fs::File>,
     saved: Vec<u8>,
     save_error: Option<String>,
     last_save: Instant,
@@ -590,24 +589,6 @@ impl FolderApp {
             }
         };
         let config = base.join("workspace.json");
-        let lock = fs::create_dir_all(&base).and_then(|_| {
-            fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(base.join("workspace.lock"))
-        });
-        let (lock, lock_error) = match lock {
-            Ok(file) => match file.try_lock() {
-                Ok(()) => (Some(file), None),
-                Err(e) => (
-                    None,
-                    Some(format!("工作区只读：另一实例正在使用，或无法锁定配置。{e}")),
-                ),
-            },
-            Err(e) => (None, Some(format!("无法访问配置目录：{e}"))),
-        };
         let loaded = Workspace::load(&config);
         let load_error = loaded.as_ref().err().map(|e| {
             format!(
@@ -617,7 +598,8 @@ impl FolderApp {
         });
         let workspace = loaded.unwrap_or_default();
         workspace.theme.apply(&cc.egui_ctx);
-        let mut error = lock_error.or(load_error);
+        let writable = load_error.is_none();
+        let mut error = load_error;
         #[cfg(windows)]
         if !crate::clipboard::install_file_paste(native_window) {
             error.get_or_insert_with(|| "文件粘贴快捷键不可用，请使用右键菜单".into());
@@ -625,18 +607,14 @@ impl FolderApp {
         let (tx, rx) = mpsc::channel();
         let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/app-icon.png"))
             .expect("embedded application icon");
-        // Only the workspace owner can run the scheduler and publish a tray icon.
-        let sync = if lock.is_some() {
+        let sync =
             match crate::sync::App::new(&cc.egui_ctx, &icon, options.config, options.background) {
                 Ok(app) => Some(app),
                 Err(e) => {
-                    error = Some(format!("云同步初始化失败：{e:#}"));
+                    error.get_or_insert_with(|| format!("云同步初始化失败：{e:#}"));
                     None
                 }
-            }
-        } else {
-            None
-        };
+            };
         Self {
             show_sync: (options.sync || options.background) && sync.is_some(),
             sync,
@@ -670,8 +648,7 @@ impl FolderApp {
             busy: false,
             system_menu_open: false,
             config,
-            writable: error.is_none(),
-            _lock: lock,
+            writable,
             saved: vec![],
             save_error: None,
             last_save: Instant::now(),
@@ -1305,6 +1282,16 @@ impl FolderApp {
         });
     }
 
+    fn can_show_sync(&self) -> bool {
+        self.sync.is_some()
+            && self.edit.is_none()
+            && self.delete.is_none()
+            && self.chooser.is_none()
+            && !self.disk_usage.open
+            && !self.global_search.open
+            && !self.help
+    }
+
     fn sync_panel(&mut self, ui: &mut egui::Ui) {
         let Some(sync) = &mut self.sync else { return };
         egui::CentralPanel::default()
@@ -1649,6 +1636,14 @@ impl eframe::App for FolderApp {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         // eframe also calls logic on repaint requests while hidden in the tray.
         self.poll();
+        if let Some(sync) = crate::instance::take_request(ctx) {
+            self.show_sync = sync && self.can_show_sync();
+            if let Some(app) = &mut self.sync {
+                app.open_window(ctx);
+            } else {
+                crate::sync::show_window(ctx);
+            }
+        }
         if self.sync.as_mut().is_some_and(|sync| sync.poll(ctx)) {
             self.refresh();
         }
@@ -1727,19 +1722,13 @@ impl eframe::App for FolderApp {
                 ui.add_space(4.0);
                 let workspace = format!("{} 工作区", egui_phosphor::regular::SQUARES_FOUR);
                 ui.selectable_value(&mut self.show_sync, false, workspace);
-                let available = self.sync.is_some()
-                    && self.edit.is_none()
-                    && self.delete.is_none()
-                    && self.chooser.is_none()
-                    && !self.disk_usage.open
-                    && !self.global_search.open
-                    && !self.help;
+                let available = self.can_show_sync();
                 let label = format!("{} 云同步", egui_phosphor::regular::CLOUD);
                 ui.add_enabled_ui(available, |ui| {
                     ui.selectable_value(&mut self.show_sync, true, label);
                 })
                 .response
-                .on_disabled_hover_text("关闭弹窗或在持有工作区的主窗口中使用云同步");
+                .on_disabled_hover_text("请先关闭弹窗或检查云同步初始化提示");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
                     let hover = ui.visuals().widgets.hovered.weak_bg_fill;
@@ -4368,7 +4357,6 @@ mod tests {
             system_menu_open: false,
             config: root.join("workspace.json"),
             writable: false,
-            _lock: None,
             saved: Vec::new(),
             save_error: None,
             last_save: Instant::now(),
